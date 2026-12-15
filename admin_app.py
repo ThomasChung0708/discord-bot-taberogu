@@ -37,7 +37,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from db import Restaurant, RestaurantDB
+from db import Restaurant, RestaurantComment, RestaurantDB
 from extractor import fetch_tabelog_business_hours, fetch_tabelog_price_info
 from sheets_sync import read_restaurants_from_sheet, sync_restaurants_to_sheet
 from url_utils import sanitize_url, validate_url
@@ -165,9 +165,15 @@ def comment_to_dict(comment, *, internal: bool = False) -> dict:
     return public_fields(result)
 
 
-def restaurant_to_dict(restaurant: Restaurant, *, internal: bool = False) -> dict:
+def restaurant_to_dict(
+    restaurant: Restaurant,
+    *,
+    internal: bool = False,
+    preloaded_comments: list[RestaurantComment] | None = None,
+) -> dict:
     """把 dataclass 轉成 JSON-friendly dict。"""
 
+    comments = db.comments_for(restaurant.id) if preloaded_comments is None else preloaded_comments
     result = {
         "id": restaurant.id,
         "name": restaurant.name,
@@ -179,7 +185,7 @@ def restaurant_to_dict(restaurant: Restaurant, *, internal: bool = False) -> dic
         "comments": restaurant.comments,
         "keywords": restaurant.keywords,
         "tags": restaurant.tags,
-        "comment_items": [comment_to_dict(comment, internal=internal) for comment in db.comments_for(restaurant.id)],
+        "comment_items": [comment_to_dict(comment, internal=internal) for comment in comments],
         "source_channel_id": restaurant.source_channel_id,
         "source_message_id": restaurant.source_message_id,
         "created_by": restaurant.created_by,
@@ -371,8 +377,16 @@ def restaurant_list(keyword: str, area: str, category: str, *, internal: bool = 
         restaurants = [restaurant for restaurant in restaurants if (restaurant.area or "") == area]
     if category:
         restaurants = [restaurant for restaurant in restaurants if restaurant.category == category]
+    comments_by_id = db.comments_for_many(restaurant.id for restaurant in restaurants)
     return {
-        "restaurants": [restaurant_to_dict(restaurant, internal=internal) for restaurant in restaurants],
+        "restaurants": [
+            restaurant_to_dict(
+                restaurant,
+                internal=internal,
+                preloaded_comments=comments_by_id.get(restaurant.id, []),
+            )
+            for restaurant in restaurants
+        ],
         "areas": db.areas(),
         "categories": db.categories(),
         "tags": db.all_tags(),
