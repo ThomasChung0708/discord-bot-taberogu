@@ -84,6 +84,9 @@ class ChatMemoryMessage:
     created_at: str
 
 
+_SQLITE_IN_CHUNK_SIZE = 900
+
+
 class RestaurantDB:
     """包裝 SQLite 操作的類別。"""
 
@@ -478,21 +481,44 @@ class RestaurantDB:
                     limit,
                 ),
             ).fetchall()
+            tags_by_id: dict[int, list[str]] | None = None
             if len(rows) < limit:
                 existing_ids = {int(row["id"]) for row in rows}
                 normalized_key = normalize_search_text(keyword)
-                extra_rows = []
-                for row in conn.execute(
-                    "SELECT * FROM restaurants ORDER BY created_at DESC"
-                ).fetchall():
-                    if int(row["id"]) in existing_ids:
-                        continue
-                    if normalized_key in self._normalized_restaurant_text(conn, row):
-                        extra_rows.append(row)
-                    if len(rows) + len(extra_rows) >= limit:
-                        break
-                rows = [*rows, *extra_rows]
-        return [self._row_to_restaurant(row) for row in rows[:limit]]
+                candidate_rows = [
+                    row
+                    for row in conn.execute(
+                        "SELECT * FROM restaurants ORDER BY created_at DESC"
+                    ).fetchall()
+                    if int(row["id"]) not in existing_ids
+                ]
+                if candidate_rows:
+                    candidate_ids = [int(row["id"]) for row in candidate_rows]
+                    candidate_tags = self._tags_for_many_conn(conn, candidate_ids)
+                    candidate_comments = self._comments_for_many_conn(conn, candidate_ids)
+                    extra_rows = []
+                    for row in candidate_rows:
+                        restaurant_id = int(row["id"])
+                        if normalized_key in self._normalized_restaurant_text(
+                            conn,
+                            row,
+                            tags=candidate_tags.get(restaurant_id, []),
+                            comments=candidate_comments.get(restaurant_id, []),
+                        ):
+                            extra_rows.append(row)
+                        if len(rows) + len(extra_rows) >= limit:
+                            break
+                    rows = [*rows, *extra_rows]
+                    if rows:
+                        missing_tag_ids = [
+                            int(row["id"])
+                            for row in rows[:limit]
+                            if int(row["id"]) not in candidate_tags
+                        ]
+                        tags_by_id = dict(candidate_tags)
+                        if missing_tag_ids:
+                            tags_by_id.update(self._tags_for_many_conn(conn, missing_tag_ids))
+            return self._rows_to_restaurants(conn, rows[:limit], tags_by_id=tags_by_id)
 
     def get(self, restaurant_id: int) -> Restaurant | None:
         """用 ID 取得單一餐廳。"""
@@ -501,7 +527,9 @@ class RestaurantDB:
             row = conn.execute(
                 "SELECT * FROM restaurants WHERE id = ?", (restaurant_id,)
             ).fetchone()
-        return self._row_to_restaurant(row) if row else None
+            if not row:
+                return None
+            return self._row_to_restaurant(row, tags=self._tags_for_conn(conn, int(row["id"])))
 
     def append_comment(
         self,
@@ -820,7 +848,7 @@ class RestaurantDB:
                 """,
                 (limit,),
             ).fetchall()
-        return [self._row_to_restaurant(row) for row in rows]
+            return self._rows_to_restaurants(conn, rows)
 
     def update_business_hours(
         self,
@@ -864,7 +892,7 @@ class RestaurantDB:
                 """,
                 (limit,),
             ).fetchall()
-        return [self._row_to_restaurant(row) for row in rows]
+            return self._rows_to_restaurants(conn, rows)
 
     def update_image_url(self, restaurant_id: int, image_url: str | None) -> Restaurant | None:
         """只更新一間餐廳的圖片 URL。"""
@@ -901,6 +929,18 @@ class RestaurantDB:
                 (restaurant_id,),
             ).fetchall()
         return [self._row_to_comment(row) for row in rows]
+
+    def comments_for_many(
+        self,
+        restaurant_ids: Iterable[int],
+    ) -> dict[int, list[RestaurantComment]]:
+        """Return normalized comments for many restaurants keyed by restaurant_id."""
+
+        unique_ids = list(dict.fromkeys(int(restaurant_id) for restaurant_id in restaurant_ids))
+        if not unique_ids:
+            return {}
+        with self.session() as conn:
+            return self._comments_for_many_conn(conn, unique_ids)
 
     def tags_for(self, restaurant_id: int) -> list[str]:
         """Return normalized tags for one restaurant."""
@@ -1176,13 +1216,35 @@ class RestaurantDB:
             rows = conn.execute(
                 "SELECT * FROM restaurants ORDER BY created_at DESC"
             ).fetchall()
-        return [self._row_to_restaurant(row) for row in rows]
+            return self._rows_to_restaurants(conn, rows)
 
-    def _row_to_restaurant(self, row: sqlite3.Row) -> Restaurant:
+    def _rows_to_restaurants(
+        self,
+        conn: sqlite3.Connection,
+        rows: list[sqlite3.Row],
+        *,
+        tags_by_id: dict[int, list[str]] | None = None,
+    ) -> list[Restaurant]:
+        if not rows:
+            return []
+        if tags_by_id is None:
+            tags_by_id = self._tags_for_many_conn(conn, (int(row["id"]) for row in rows))
+        return [
+            self._row_to_restaurant(row, tags=tags_by_id.get(int(row["id"]), []))
+            for row in rows
+        ]
+
+    def _row_to_restaurant(
+        self,
+        row: sqlite3.Row,
+        *,
+        tags: list[str] | None = None,
+    ) -> Restaurant:
         """把 SQLite row 轉成 Restaurant dataclass。"""
 
-        with self.session() as conn:
-            tags = self._tags_for_conn(conn, int(row["id"]))
+        if tags is None:
+            with self.session() as conn:
+                tags = self._tags_for_conn(conn, int(row["id"]))
         return Restaurant(
             id=int(row["id"]),
             name=row["name"],
@@ -1193,7 +1255,7 @@ class RestaurantDB:
             image_url=row["image_url"],
             comments=row["comments"],
             keywords=json.loads(row["keywords_json"]),
-            tags=tags,
+            tags=list(tags),
             source_channel_id=int(row["source_channel_id"]),
             source_message_id=row["source_message_id"],
             created_by=row["created_by"],
@@ -1251,17 +1313,83 @@ class RestaurantDB:
         ).fetchall()
         return [str(row["tag"]) for row in rows]
 
-    def _normalized_restaurant_text(self, conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    @staticmethod
+    def _tags_for_many_conn(
+        conn: sqlite3.Connection,
+        restaurant_ids: Iterable[int],
+    ) -> dict[int, list[str]]:
+        unique_ids = list(dict.fromkeys(int(restaurant_id) for restaurant_id in restaurant_ids))
+        tags_by_id: dict[int, list[str]] = {restaurant_id: [] for restaurant_id in unique_ids}
+        if not unique_ids:
+            return tags_by_id
+        for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT restaurant_id, tag FROM restaurant_tags
+                WHERE restaurant_id IN ({placeholders})
+                ORDER BY tag
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                tags_by_id[int(row["restaurant_id"])].append(str(row["tag"]))
+        return tags_by_id
+
+    @classmethod
+    def _comments_for_many_conn(
+        cls,
+        conn: sqlite3.Connection,
+        restaurant_ids: Iterable[int],
+    ) -> dict[int, list[RestaurantComment]]:
+        unique_ids = list(dict.fromkeys(int(restaurant_id) for restaurant_id in restaurant_ids))
+        comments_by_id: dict[int, list[RestaurantComment]] = {
+            restaurant_id: [] for restaurant_id in unique_ids
+        }
+        if not unique_ids:
+            return comments_by_id
+        for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM restaurant_comments
+                WHERE restaurant_id IN ({placeholders})
+                ORDER BY created_at ASC, id ASC
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                comments_by_id[int(row["restaurant_id"])].append(cls._row_to_comment(row))
+        return comments_by_id
+
+    def _normalized_restaurant_text(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        tags: list[str] | None = None,
+        comments: list[RestaurantComment] | None = None,
+    ) -> str:
         """Build the full searchable text for normalized Python-side search."""
 
         restaurant_id = int(row["id"])
-        comment_rows = conn.execute(
-            """
-            SELECT comment FROM restaurant_comments
-            WHERE restaurant_id = ?
-            """,
-            (restaurant_id,),
-        ).fetchall()
+        if tags is None:
+            tags = self._tags_for_conn(conn, restaurant_id)
+        if comments is None:
+            comment_texts = [
+                str(comment["comment"] or "")
+                for comment in conn.execute(
+                    """
+                    SELECT comment FROM restaurant_comments
+                    WHERE restaurant_id = ?
+                    """,
+                    (restaurant_id,),
+                ).fetchall()
+            ]
+        else:
+            comment_texts = [str(comment.comment or "") for comment in comments]
         return normalize_search_text(
             " ".join(
                 str(part or "")
@@ -1271,8 +1399,8 @@ class RestaurantDB:
                     row["area"],
                     row["comments"],
                     row["keywords_json"],
-                    " ".join(self._tags_for_conn(conn, restaurant_id)),
-                    " ".join(str(comment["comment"] or "") for comment in comment_rows),
+                    " ".join(tags),
+                    " ".join(comment_texts),
                 ]
             )
         )
