@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 function node(tag='div') {
-  return {tagName:tag.toUpperCase(),value:'',files:[],hidden:false,disabled:false,children:[],dataset:{},attrs:{},handlers:{},
+  return {tagName:tag.toUpperCase(),value:'',checked:false,files:[],hidden:false,disabled:false,children:[],dataset:{},attrs:{},handlers:{},
     classList:{add(){},remove(){},toggle(){}},
     addEventListener(type,fn){(this.handlers[type]??=[]).push(fn);},
     append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
@@ -35,6 +35,9 @@ async function testAdmin() {
       if(options.method==='PUT'){
         const payload=JSON.parse(options.body);
         await new Promise(resolve=>{pendingPut=resolve;});Object.assign(first,payload);return structuredClone(first);
+      }
+      if(options.method==='POST' && url==='/api/patrol-tabelog'){
+        return {ok:true,checked:3,changed:2,coords_updated:1,closed:[{id:1,name:'閉店拉麵',tabelog_status:'closed',relocated_url:null}],relocated:[{id:2,name:'搬遷壽司',tabelog_status:'relocated',relocated_url:'https://tabelog.com/tokyo/new/'}],paused:[]};
       }
       if(url.startsWith('/api/admin/restaurants?'))return {restaurants:structuredClone(shops),areas:['京都'],categories:['咖啡']};
       if(url.startsWith('/api/admin/restaurants/'))return structuredClone(shops.find(shop=>String(shop.id)===url.split('/').pop()));
@@ -81,7 +84,15 @@ async function testAdmin() {
   pendingPut();await settle();
   get('visitStatusFilter').value='visited';await fire(get('visitStatusFilter'),'change');
   assert(requests.at(-1).url.includes('visit_status=visited'),'Admin visit status filter sends query param');
-  console.log('PASS admin: draft guards, omitted legacy payload, zero budget, slow-save lock, draft retention, range and coordinate/status validation');
+  await fire(get('patrolTabelog'),'click');
+  const patrolReq=requests.find(row=>row.url==='/api/patrol-tabelog');
+  assert(patrolReq&&patrolReq.options.method==='POST','Patrol button posts to /api/patrol-tabelog');
+  assert.equal(JSON.parse(patrolReq.options.body).limit,5,'Patrol button uses limit 5');
+  assert(get('maintenanceStatus').textContent.includes('已巡檢 3 間'),'Patrol status reports checked count');
+  assert(get('maintenanceStatus').textContent.includes('補座標 1 間'),'Patrol status reports coords count');
+  assert(get('maintenanceStatus').textContent.includes('閉店拉麵'),'Patrol status lists closed shop name');
+  assert(get('maintenanceStatus').textContent.includes('搬遷壽司'),'Patrol status lists relocated shop name');
+  console.log('PASS admin: draft guards, omitted legacy payload, zero budget, slow-save lock, draft retention, range, coordinate/status validation and patrol');
 }
 
 function sharedContext(nodes=new Map()) {
@@ -149,14 +160,15 @@ async function testPublic() {
   }
   N.comments(metadata,[comment],true);
   assert.equal(text(metadata.children[0].children[0]),'Private creator · 2026-11-21','Admin retains creator');
-  const shops=[{id:1,name:'No budgets',visit_status:'wishlist',tabelog_status:'open'},
-    {id:2,name:'Lunch',lunch_budget_text:'￥1,000',visit_status:'visited',tabelog_status:'closed'},
-    {id:3,name:'Dinner',dinner_budget_text:'￥2,000',visit_status:'wishlist',tabelog_status:'open'},
-    {id:4,name:'Both',lunch_budget_text:'￥3,000',dinner_budget_text:'￥4,000',visit_status:'visited',tabelog_status:'open'}];
+  const shops=[{id:1,name:'No budgets',visit_status:'wishlist',tabelog_status:'open',is_open_now:true,is_open_sunday:true},
+    {id:2,name:'Lunch',lunch_budget_text:'￥1,000',visit_status:'visited',tabelog_status:'closed',is_open_now:false,is_open_sunday:false},
+    {id:3,name:'Dinner',dinner_budget_text:'￥2,000',visit_status:'wishlist',tabelog_status:'open',is_open_now:false,is_open_sunday:false},
+    {id:4,name:'Both',lunch_budget_text:'￥3,000',dinner_budget_text:'￥4,000',visit_status:'visited',tabelog_status:'open',is_open_now:null,is_open_sunday:null}];
   const publicUrls=[];
+  let returnEmpty=false;
   N.request=async url=>{
     publicUrls.push(url);
-    if(url.startsWith('/api/restaurants?'))return {restaurants:shops,areas:[],categories:[]};
+    if(url.startsWith('/api/restaurants?'))return {restaurants:returnEmpty?[]:shops,areas:[],categories:[]};
     if(url.endsWith('/comments'))return {comments:[comment]};
     return shops.find(shop=>String(shop.id)===url.split('/').pop());
   };
@@ -172,16 +184,31 @@ async function testPublic() {
   assert.equal(text(prices[2]),'午餐未記錄晚餐￥2,000');
   assert.equal(text(prices[3]),'午餐￥3,000晚餐￥4,000');
   assert(text(rows[0].children[1]).includes('想去'),'Wishlist badge renders inside shop info');
+  assert(text(rows[0].children[1]).includes('營業中'),'Open-now badge renders inside shop info');
+  assert(text(rows[0].children[1]).includes('週日有開'),'Sunday-open badge renders inside shop info');
   assert(text(rows[1].children[1]).includes('已吃過'),'Visited badge renders inside shop info');
   assert(text(rows[1].children[1]).includes('閉店'),'Closed Tabelog badge renders inside shop info');
+  assert(text(rows[2].children[1]).includes('休息中'),'Closed-now badge renders inside shop info');
+  assert(!text(rows[3].children[1]).includes('營業中')&&!text(rows[3].children[1]).includes('休息中'),'Null open status renders no open-hours badge');
   rows[0].handlers.click[0]();await settle();
   const facts=get('detailContent').children.find(child=>child.tagName==='DL');
   assert.equal(facts.children.length,3,'Missing detail budgets share one fact with hours and recommender');
   assert.equal(text(facts.children[0]),'預算未記錄');
   assert(text(get('detailContent')).includes('想去'),'Detail modal renders visit status outside detail-facts');
+  assert(text(get('detailContent')).includes('營業中'),'Detail modal renders open-now badge outside detail-facts');
   get('visitStatus').value='visited';for(const fn of get('visitStatus').handlers.change||[])fn();await settle();
   assert(publicUrls.at(-1).includes('visit_status=visited'),'Public visitStatus filter sends query param');
-  console.log('PASS public: date-only comments, admin creators, single missing-budget line, recorded budgets, status badges and detail');
+  get('openNow').checked=true;for(const fn of get('openNow').handlers.change||[])fn();await settle();
+  assert(publicUrls.at(-1).includes('open_now=1'),'Public openNow checkbox sends open_now=1');
+  get('openSunday').checked=true;returnEmpty=true;for(const fn of get('openSunday').handlers.change||[])fn();await settle();
+  assert(publicUrls.at(-1).includes('open_sunday=1'),'Public openSunday checkbox sends open_sunday=1');
+  const clearBtn=get('listState').children.find(child=>child.tagName==='BUTTON');
+  assert(clearBtn,'Empty state renders clear filters button');
+  returnEmpty=false;for(const fn of clearBtn.handlers.click||[])fn();await settle();
+  assert.equal(get('openNow').checked,false,'Clear button resets openNow');
+  assert.equal(get('openSunday').checked,false,'Clear button resets openSunday');
+  assert(!publicUrls.at(-1).includes('open_now=')&&!publicUrls.at(-1).includes('open_sunday='),'Cleared request omits open filters');
+  console.log('PASS public: date-only comments, admin creators, single missing-budget line, recorded budgets, status/open badges, open filters and detail');
 }
 (async()=>{await testAdmin();await testShared();await testPublic();})().catch(error=>{console.error(error);process.exitCode=1;});
 

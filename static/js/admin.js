@@ -175,7 +175,8 @@
     ['syncSheet','/api/sync-sheet',()=>t('本機資料庫 → Google Sheet：將以目前資料庫覆寫遠端工作表內容。遠端手動修改可能遺失。繼續？','ローカル DB → Google Sheet：現在の DB でリモートシートを上書きします。シートでの手動変更は失われる場合があります。続行しますか？'),null],
     ['cleanupTaxonomy','/api/cleanup-taxonomy',()=>t('整理本機資料庫所有店家的地區與分類？現有文字會更新為統一格式，建議先備份。','ローカル DB 全体のエリア・分類を統一しますか？既存の表記が変更されます。先にバックアップしてください。'),null],
     ['enrichPrices','/api/enrich-prices',()=>t('Tabelog → 本機資料庫：最多檢查 5 間店，將查得的價格寫入缺少價格的紀錄。繼續？','Tabelog → ローカル DB：最大 5 件を確認して、価格のない記録を補完します。続行しますか？'),{limit:5}],
-    ['enrichHours','/api/enrich-hours',()=>t('Tabelog → 本機資料庫：最多檢查 5 間店，將查得的營業時間寫入缺少時間的紀錄。繼續？','Tabelog → ローカル DB：最大 5 件を確認して、営業時間のない記録を補完します。続行しますか？'),{limit:5}]
+    ['enrichHours','/api/enrich-hours',()=>t('Tabelog → 本機資料庫：最多檢查 5 間店，將查得的營業時間寫入缺少時間的紀錄。繼續？','Tabelog → ローカル DB：最大 5 件を確認して、営業時間のない記録を補完します。続行しますか？'),{limit:5}],
+    ['patrolTabelog','/api/patrol-tabelog',()=>t('Tabelog → 本機資料庫：最多檢查 5 間最久未巡檢的店，更新閉店／搬遷／暫停刊登狀態與缺漏座標。繼續？','Tabelog → ローカル DB：確認が古い順に最大 5 件を確認し、閉店・移転・掲載保留と不足座標を更新します。続行しますか？'),{limit:5}]
   ];
   operations.forEach(([id,url,confirmation,payload])=>$(id).addEventListener('click',()=>{
     if(state.busy || !discard() || !confirm(confirmation()))return;
@@ -187,6 +188,17 @@
       if(id==='syncSheet')result=t(`已同步 ${data.count} 間至 Google Sheet；讀回確認 ${data.verified_count} 間。`,`${data.count} 件を Google Sheet に同期。${data.verified_count} 件を読み戻して確認。`);
       if(id==='cleanupTaxonomy')result=t(`已整理 ${data.changed} 間店。`,`${data.changed} 件を整理しました。`);
       if(id==='enrichPrices'||id==='enrichHours')result=t(`已檢查 ${data.checked} 間，更新 ${data.updated} 間。`,`${data.checked} 件確認、${data.updated} 件更新。`);
+      if(id==='patrolTabelog'){
+        const parts=[t(`已巡檢 ${data.checked} 間，狀態異動 ${data.changed} 間，補座標 ${data.coords_updated} 間。`,`${data.checked} 件を確認、状態変更 ${data.changed} 件、座標補完 ${data.coords_updated} 件。`)];
+        const flagged=[
+          [t('閉店','閉店'),data.closed],
+          [t('搬遷','移転'),data.relocated],
+          [t('暫停刊登','掲載保留'),data.paused],
+        ].filter(([,items])=>Array.isArray(items)&&items.length)
+          .map(([label,items])=>`${label}：${items.map(item=>item.name).join('、')}`);
+        if(flagged.length)parts.push(flagged.join(' ／ '));
+        result=parts.join('\n');
+      }
       message(result,false,$('maintenanceStatus'));
       if(N.safeUrl(data.worksheet_url))$('maintenanceStatus').append(document.createTextNode(' '),N.link(t('開啟 Google Sheet','Google Sheet を開く'),data.worksheet_url,true));
     },$('maintenanceStatus'));
