@@ -3,7 +3,7 @@
 .sidebar{min-width:0}
 .sidebar h2{font-size:var(--text-md);margin-bottom:var(--space-4)}
 .sidebar .toolbar{grid-template-columns:1fr 1fr;gap:var(--space-3)}
-.sidebar .toolbar label:first-child{grid-column:1/-1}
+.sidebar .toolbar label:first-child,.sidebar .toolbar label:last-child{grid-column:1/-1}
 .admin-row{display:block;text-align:left;width:100%;padding:var(--space-3);border:0;border-bottom:1px solid var(--line);border-radius:0;min-height:76px}
 .admin-row strong{display:block;font-family:var(--display);font-size:1.1rem}
 .admin-row[aria-pressed="true"]{background:var(--tint);outline:1px solid var(--accent);outline-offset:-1px}

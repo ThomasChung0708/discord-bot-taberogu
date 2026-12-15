@@ -13,6 +13,7 @@ from __future__ import annotations
 """
 
 import json
+import math
 import re
 import sqlite3
 import unicodedata
@@ -23,6 +24,57 @@ from collections.abc import Iterator
 from typing import Iterable
 
 from url_utils import validate_url
+
+
+VALID_VISIT_STATUSES = ("wishlist", "visited")
+VALID_TABELOG_STATUSES = ("open", "closed", "relocated", "paused", "unknown")
+_VISIT_STATUS_ALIASES = {
+    "wishlist": "wishlist",
+    "想去": "wishlist",
+    "口袋名單": "wishlist",
+    "行きたい": "wishlist",
+    "visited": "visited",
+    "已吃過": "visited",
+    "踩點": "visited",
+    "訪問済": "visited",
+}
+_TABELOG_STATUS_SET = frozenset(VALID_TABELOG_STATUSES)
+_UNSET = object()
+
+
+def normalize_visit_status(value: str | None) -> str:
+    """Normalize visit status aliases to 'wishlist' or 'visited'."""
+
+    key = unicodedata.normalize("NFKC", str(value or "")).strip().casefold()
+    return _VISIT_STATUS_ALIASES.get(key, "wishlist")
+
+
+def normalize_tabelog_status(value: str | None) -> str:
+    """Normalize Tabelog availability status with 'open' as default."""
+
+    key = unicodedata.normalize("NFKC", str(value or "")).strip().casefold()
+    return key if key in _TABELOG_STATUS_SET else "open"
+
+
+def _normalize_coordinates(
+    latitude: float | None,
+    longitude: float | None,
+) -> tuple[float | None, float | None]:
+    """Validate paired WGS84 coordinates (both finite numbers or both None)."""
+
+    if (latitude is None) != (longitude is None):
+        raise ValueError("latitude and longitude must both be provided or both be None")
+    if latitude is None and longitude is None:
+        return None, None
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        raise ValueError("latitude and longitude must be finite numbers")
+    lat = float(latitude)
+    lng = float(longitude)
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise ValueError("latitude and longitude must be finite numbers")
+    if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lng <= 180.0):
+        raise ValueError("latitude must be in [-90, 90] and longitude in [-180, 180]")
+    return lat, lng
 
 
 @dataclass(frozen=True)
@@ -57,6 +109,12 @@ class Restaurant:
     price_updated_at: str | None = None
     business_hours_text: str | None = None
     business_hours_updated_at: str | None = None
+    visit_status: str = "wishlist"
+    latitude: float | None = None
+    longitude: float | None = None
+    business_hours_json: str | None = None
+    tabelog_status: str = "open"
+    tabelog_status_checked_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +213,12 @@ class RestaurantDB:
                     price_updated_at TEXT,
                     business_hours_text TEXT,
                     business_hours_updated_at TEXT,
+                    visit_status TEXT NOT NULL DEFAULT 'wishlist',
+                    latitude REAL,
+                    longitude REAL,
+                    business_hours_json TEXT,
+                    tabelog_status TEXT NOT NULL DEFAULT 'open',
+                    tabelog_status_checked_at TEXT,
                     UNIQUE(name, tabelog_url)
                 )
                 """
@@ -170,8 +234,17 @@ class RestaurantDB:
             self._ensure_column(conn, "recommended_by", "TEXT")
             self._ensure_column(conn, "business_hours_text", "TEXT")
             self._ensure_column(conn, "business_hours_updated_at", "TEXT")
+            self._ensure_column(conn, "visit_status", "TEXT NOT NULL DEFAULT 'wishlist'")
+            self._ensure_column(conn, "latitude", "REAL")
+            self._ensure_column(conn, "longitude", "REAL")
+            self._ensure_column(conn, "business_hours_json", "TEXT")
+            self._ensure_column(conn, "tabelog_status", "TEXT NOT NULL DEFAULT 'open'")
+            self._ensure_column(conn, "tabelog_status_checked_at", "TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_restaurants_category ON restaurants(category)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_restaurants_visit_status ON restaurants(visit_status)"
             )
             conn.execute(
                 """
@@ -349,6 +422,12 @@ class RestaurantDB:
         price_updated_at: str | None = None,
         business_hours_text: str | None = None,
         business_hours_updated_at: str | None = None,
+        visit_status: str = "wishlist",
+        latitude: float | None = None,
+        longitude: float | None = None,
+        business_hours_json: str | None = None,
+        tabelog_status: str = "open",
+        tabelog_status_checked_at: str | None = None,
     ) -> int:
         """新增或覆蓋同一家餐廳。
 
@@ -361,6 +440,19 @@ class RestaurantDB:
         image_url = validate_url(image_url, image=True)
         category = normalize_category(category)
         area = normalize_area(area)
+        normalized_visit = normalize_visit_status(visit_status)
+        normalized_tabelog_status = normalize_tabelog_status(tabelog_status)
+        lat, lng = _normalize_coordinates(latitude, longitude)
+        clean_hours_json = (
+            business_hours_json.strip()
+            if isinstance(business_hours_json, str) and business_hours_json.strip()
+            else None
+        )
+        clean_checked_at = (
+            tabelog_status_checked_at.strip()
+            if isinstance(tabelog_status_checked_at, str) and tabelog_status_checked_at.strip()
+            else None
+        )
         clean_keywords = clean_keyword_list(keywords, name=name, category=category, area=area)
         with self.session() as conn:
             cur = conn.execute(
@@ -370,11 +462,13 @@ class RestaurantDB:
                     keywords_json, source_channel_id, source_message_id, created_by, recommended_by,
                     lunch_budget_text, lunch_budget_min, lunch_budget_max,
                     dinner_budget_text, dinner_budget_min, dinner_budget_max, price_updated_at,
-                    business_hours_text, business_hours_updated_at
+                    business_hours_text, business_hours_updated_at,
+                    visit_status, latitude, longitude, business_hours_json,
+                    tabelog_status, tabelog_status_checked_at
                 )
                 VALUES (
                     (SELECT id FROM restaurants WHERE name = ? AND COALESCE(tabelog_url, '') = COALESCE(?, '')),
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -397,7 +491,23 @@ class RestaurantDB:
                     dinner_budget_max = excluded.dinner_budget_max,
                     price_updated_at = excluded.price_updated_at,
                     business_hours_text = excluded.business_hours_text,
-                    business_hours_updated_at = excluded.business_hours_updated_at
+                    business_hours_updated_at = excluded.business_hours_updated_at,
+                    visit_status = CASE
+                        WHEN excluded.visit_status = 'visited' THEN 'visited'
+                        ELSE restaurants.visit_status
+                    END,
+                    latitude = COALESCE(excluded.latitude, restaurants.latitude),
+                    longitude = COALESCE(excluded.longitude, restaurants.longitude),
+                    business_hours_json = COALESCE(excluded.business_hours_json, restaurants.business_hours_json),
+                    tabelog_status = CASE
+                        WHEN excluded.tabelog_status_checked_at IS NOT NULL OR excluded.tabelog_status != 'open'
+                        THEN excluded.tabelog_status
+                        ELSE restaurants.tabelog_status
+                    END,
+                    tabelog_status_checked_at = COALESCE(
+                        excluded.tabelog_status_checked_at,
+                        restaurants.tabelog_status_checked_at
+                    )
                 RETURNING id
                 """,
                 (
@@ -424,6 +534,12 @@ class RestaurantDB:
                     price_updated_at,
                     business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
                     business_hours_updated_at,
+                    normalized_visit,
+                    lat,
+                    lng,
+                    clean_hours_json,
+                    normalized_tabelog_status,
+                    clean_checked_at,
                 ),
             )
             restaurant_id = int(cur.fetchone()[0])
@@ -439,7 +555,12 @@ class RestaurantDB:
                 )
             return restaurant_id
 
-    def search(self, keyword: str, limit: int = 25) -> list[Restaurant]:
+    def search(
+        self,
+        keyword: str,
+        limit: int = 25,
+        visit_status: str | None = None,
+    ) -> list[Restaurant]:
         """搜尋餐廳。
 
         第一段用 SQLite LIKE 做快速搜尋。
@@ -448,48 +569,58 @@ class RestaurantDB:
         """
 
         key = keyword.strip().lower()
+        normalized_visit = (
+            normalize_visit_status(visit_status)
+            if visit_status is not None and str(visit_status).strip()
+            else None
+        )
+        visit_clause = " AND visit_status = ?" if normalized_visit else ""
+        like_params: list[object] = [f"%{key}%"] * 7
+        if normalized_visit:
+            like_params.append(normalized_visit)
+        like_params.append(limit)
         with self.session() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM restaurants
-                WHERE lower(name) LIKE ?
-                   OR lower(category) LIKE ?
-                   OR lower(area) LIKE ?
-                   OR lower(comments) LIKE ?
-                   OR lower(keywords_json) LIKE ?
-                   OR EXISTS (
-                       SELECT 1 FROM restaurant_comments
-                       WHERE restaurant_comments.restaurant_id = restaurants.id
-                         AND lower(restaurant_comments.comment) LIKE ?
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM restaurant_tags
-                       WHERE restaurant_tags.restaurant_id = restaurants.id
-                         AND lower(restaurant_tags.tag) LIKE ?
-                   )
+                WHERE (
+                    lower(name) LIKE ?
+                    OR lower(category) LIKE ?
+                    OR lower(area) LIKE ?
+                    OR lower(comments) LIKE ?
+                    OR lower(keywords_json) LIKE ?
+                    OR EXISTS (
+                        SELECT 1 FROM restaurant_comments
+                        WHERE restaurant_comments.restaurant_id = restaurants.id
+                          AND lower(restaurant_comments.comment) LIKE ?
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM restaurant_tags
+                        WHERE restaurant_tags.restaurant_id = restaurants.id
+                          AND lower(restaurant_tags.tag) LIKE ?
+                    )
+                ){visit_clause}
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (
-                    f"%{key}%",
-                    f"%{key}%",
-                    f"%{key}%",
-                    f"%{key}%",
-                    f"%{key}%",
-                    f"%{key}%",
-                    f"%{key}%",
-                    limit,
-                ),
+                like_params,
             ).fetchall()
             tags_by_id: dict[int, list[str]] | None = None
             if len(rows) < limit:
                 existing_ids = {int(row["id"]) for row in rows}
                 normalized_key = normalize_search_text(keyword)
-                candidate_rows = [
-                    row
-                    for row in conn.execute(
+                if normalized_visit:
+                    all_candidates = conn.execute(
+                        "SELECT * FROM restaurants WHERE visit_status = ? ORDER BY created_at DESC",
+                        (normalized_visit,),
+                    ).fetchall()
+                else:
+                    all_candidates = conn.execute(
                         "SELECT * FROM restaurants ORDER BY created_at DESC"
                     ).fetchall()
+                candidate_rows = [
+                    row
+                    for row in all_candidates
                     if int(row["id"]) not in existing_ids
                 ]
                 if candidate_rows:
@@ -590,6 +721,12 @@ class RestaurantDB:
         price_updated_at: str | None = None,
         business_hours_text: str | None = None,
         business_hours_updated_at: str | None = None,
+        visit_status: str | object = _UNSET,
+        latitude: float | None | object = _UNSET,
+        longitude: float | None | object = _UNSET,
+        business_hours_json: str | None | object = _UNSET,
+        tabelog_status: str | object = _UNSET,
+        tabelog_status_checked_at: str | None | object = _UNSET,
     ) -> Restaurant | None:
         """更新後台表單送來的餐廳資料。
 
@@ -602,52 +739,81 @@ class RestaurantDB:
         image_url = validate_url(image_url, image=True)
         category = normalize_category(category)
         area = normalize_area(area)
+        if (latitude is _UNSET) != (longitude is _UNSET):
+            raise ValueError("latitude and longitude must be provided together")
+        if latitude is not _UNSET:
+            lat, lng = _normalize_coordinates(latitude, longitude)  # type: ignore[arg-type]
         clean_keywords = clean_keyword_list(keywords, name=name, category=category, area=area)
+        set_clauses = [
+            "name = ?",
+            "category = ?",
+            "area = ?",
+            "tabelog_url = ?",
+            "google_maps_url = ?",
+            "image_url = ?",
+            "comments = COALESCE(?, comments)",
+            "keywords_json = ?",
+            "recommended_by = ?",
+            "lunch_budget_text = COALESCE(?, lunch_budget_text)",
+            "lunch_budget_min = COALESCE(?, lunch_budget_min)",
+            "lunch_budget_max = COALESCE(?, lunch_budget_max)",
+            "dinner_budget_text = COALESCE(?, dinner_budget_text)",
+            "dinner_budget_min = COALESCE(?, dinner_budget_min)",
+            "dinner_budget_max = COALESCE(?, dinner_budget_max)",
+            "price_updated_at = COALESCE(?, price_updated_at)",
+            "business_hours_text = ?",
+            "business_hours_updated_at = COALESCE(?, business_hours_updated_at)",
+        ]
+        params: list[object] = [
+            name.strip(),
+            category,
+            area,
+            tabelog_url.strip() if tabelog_url and tabelog_url.strip() else None,
+            google_maps_url.strip() if google_maps_url and google_maps_url.strip() else None,
+            image_url.strip() if image_url and image_url.strip() else None,
+            comments,  # None preserves current notes; explicit text keeps its exact bytes.
+            json.dumps(clean_keywords, ensure_ascii=False),
+            recommended_by.strip() if recommended_by and recommended_by.strip() else None,
+            lunch_budget_text.strip() if lunch_budget_text and lunch_budget_text.strip() else None,
+            lunch_budget_min,
+            lunch_budget_max,
+            dinner_budget_text.strip() if dinner_budget_text and dinner_budget_text.strip() else None,
+            dinner_budget_min,
+            dinner_budget_max,
+            price_updated_at,
+            business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+            business_hours_updated_at,
+        ]
+        if visit_status is not _UNSET:
+            set_clauses.append("visit_status = ?")
+            params.append(normalize_visit_status(visit_status))  # type: ignore[arg-type]
+        if latitude is not _UNSET:
+            set_clauses.append("latitude = ?")
+            set_clauses.append("longitude = ?")
+            params.append(lat)
+            params.append(lng)
+        if business_hours_json is not _UNSET:
+            set_clauses.append("business_hours_json = ?")
+            params.append(
+                business_hours_json.strip()
+                if isinstance(business_hours_json, str) and business_hours_json.strip()
+                else None
+            )
+        if tabelog_status is not _UNSET:
+            set_clauses.append("tabelog_status = ?")
+            params.append(normalize_tabelog_status(tabelog_status))  # type: ignore[arg-type]
+        if tabelog_status_checked_at is not _UNSET:
+            set_clauses.append("tabelog_status_checked_at = ?")
+            params.append(
+                tabelog_status_checked_at.strip()
+                if isinstance(tabelog_status_checked_at, str) and tabelog_status_checked_at.strip()
+                else None
+            )
+        params.append(restaurant_id)
         with self.session() as conn:
             cur = conn.execute(
-                """
-                UPDATE restaurants
-                SET name = ?,
-                    category = ?,
-                    area = ?,
-                    tabelog_url = ?,
-                    google_maps_url = ?,
-                    image_url = ?,
-                    comments = COALESCE(?, comments),
-                    keywords_json = ?,
-                    recommended_by = ?,
-                    lunch_budget_text = COALESCE(?, lunch_budget_text),
-                    lunch_budget_min = COALESCE(?, lunch_budget_min),
-                    lunch_budget_max = COALESCE(?, lunch_budget_max),
-                    dinner_budget_text = COALESCE(?, dinner_budget_text),
-                    dinner_budget_min = COALESCE(?, dinner_budget_min),
-                    dinner_budget_max = COALESCE(?, dinner_budget_max),
-                    price_updated_at = COALESCE(?, price_updated_at),
-                    business_hours_text = ?,
-                    business_hours_updated_at = COALESCE(?, business_hours_updated_at)
-                WHERE id = ?
-                """,
-                (
-                    name.strip(),
-                    category,
-                    area,
-                    tabelog_url.strip() if tabelog_url and tabelog_url.strip() else None,
-                    google_maps_url.strip() if google_maps_url and google_maps_url.strip() else None,
-                    image_url.strip() if image_url and image_url.strip() else None,
-                    comments,  # None preserves current notes; explicit text keeps its exact bytes.
-                    json.dumps(clean_keywords, ensure_ascii=False),
-                    recommended_by.strip() if recommended_by and recommended_by.strip() else None,
-                    lunch_budget_text.strip() if lunch_budget_text and lunch_budget_text.strip() else None,
-                    lunch_budget_min,
-                    lunch_budget_max,
-                    dinner_budget_text.strip() if dinner_budget_text and dinner_budget_text.strip() else None,
-                    dinner_budget_min,
-                    dinner_budget_max,
-                    price_updated_at,
-                    business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
-                    business_hours_updated_at,
-                    restaurant_id,
-                ),
+                f"UPDATE restaurants SET {', '.join(set_clauses)} WHERE id = ?",
+                params,
             )
             if cur.rowcount == 0:
                 return None
@@ -677,6 +843,12 @@ class RestaurantDB:
         price_updated_at: str | None = None,
         business_hours_text: str | None = None,
         business_hours_updated_at: str | None = None,
+        visit_status: str | object = _UNSET,
+        latitude: float | None | object = _UNSET,
+        longitude: float | None | object = _UNSET,
+        business_hours_json: str | None | object = _UNSET,
+        tabelog_status: str | object = _UNSET,
+        tabelog_status_checked_at: str | None | object = _UNSET,
     ) -> int:
         """從 Google Sheet 匯入一間餐廳。
 
@@ -691,6 +863,12 @@ class RestaurantDB:
         image_url = validate_url(image_url, image=True)
         category = normalize_category(category)
         area = normalize_area(area)
+        if (latitude is _UNSET) != (longitude is _UNSET):
+            raise ValueError("latitude and longitude must be provided together")
+        lat: float | None = None
+        lng: float | None = None
+        if latitude is not _UNSET:
+            lat, lng = _normalize_coordinates(latitude, longitude)  # type: ignore[arg-type]
         clean_keywords = clean_keyword_list(keywords, name=name, category=category, area=area)
         with self.session() as conn:
             existing = None
@@ -705,50 +883,75 @@ class RestaurantDB:
                 ).fetchone()
             if existing is not None:
                 restaurant_id = int(existing["id"])
+                set_clauses = [
+                    "name = ?",
+                    "category = ?",
+                    "area = ?",
+                    "tabelog_url = ?",
+                    "google_maps_url = ?",
+                    "image_url = ?",
+                    "comments = ?",
+                    "keywords_json = ?",
+                    "recommended_by = COALESCE(?, recommended_by)",
+                    "lunch_budget_text = ?",
+                    "lunch_budget_min = ?",
+                    "lunch_budget_max = ?",
+                    "dinner_budget_text = ?",
+                    "dinner_budget_min = ?",
+                    "dinner_budget_max = ?",
+                    "price_updated_at = ?",
+                    "business_hours_text = COALESCE(?, business_hours_text)",
+                    "business_hours_updated_at = COALESCE(?, business_hours_updated_at)",
+                ]
+                params: list[object] = [
+                    name.strip(),
+                    category,
+                    area,
+                    tabelog_url.strip() if tabelog_url and tabelog_url.strip() else None,
+                    google_maps_url.strip() if google_maps_url and google_maps_url.strip() else None,
+                    image_url.strip() if image_url and image_url.strip() else None,
+                    comments.strip(),
+                    json.dumps(clean_keywords, ensure_ascii=False),
+                    recommended_by.strip() if recommended_by and recommended_by.strip() else None,
+                    lunch_budget_text,
+                    lunch_budget_min,
+                    lunch_budget_max,
+                    dinner_budget_text,
+                    dinner_budget_min,
+                    dinner_budget_max,
+                    price_updated_at,
+                    business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+                    business_hours_updated_at,
+                ]
+                if visit_status is not _UNSET:
+                    set_clauses.append("visit_status = ?")
+                    params.append(normalize_visit_status(visit_status))  # type: ignore[arg-type]
+                if latitude is not _UNSET:
+                    set_clauses.append("latitude = ?")
+                    set_clauses.append("longitude = ?")
+                    params.append(lat)
+                    params.append(lng)
+                if business_hours_json is not _UNSET:
+                    set_clauses.append("business_hours_json = COALESCE(?, business_hours_json)")
+                    params.append(
+                        business_hours_json.strip()
+                        if isinstance(business_hours_json, str) and business_hours_json.strip()
+                        else None
+                    )
+                if tabelog_status is not _UNSET:
+                    set_clauses.append("tabelog_status = ?")
+                    params.append(normalize_tabelog_status(tabelog_status))  # type: ignore[arg-type]
+                if tabelog_status_checked_at is not _UNSET:
+                    set_clauses.append("tabelog_status_checked_at = COALESCE(?, tabelog_status_checked_at)")
+                    params.append(
+                        tabelog_status_checked_at.strip()
+                        if isinstance(tabelog_status_checked_at, str) and tabelog_status_checked_at.strip()
+                        else None
+                    )
+                params.append(restaurant_id)
                 conn.execute(
-                    """
-                    UPDATE restaurants
-                    SET name = ?,
-                        category = ?,
-                        area = ?,
-                        tabelog_url = ?,
-                        google_maps_url = ?,
-                        image_url = ?,
-                        comments = ?,
-                        keywords_json = ?,
-                        recommended_by = COALESCE(?, recommended_by),
-                        lunch_budget_text = ?,
-                        lunch_budget_min = ?,
-                        lunch_budget_max = ?,
-                        dinner_budget_text = ?,
-                        dinner_budget_min = ?,
-                        dinner_budget_max = ?,
-                        price_updated_at = ?,
-                        business_hours_text = COALESCE(?, business_hours_text),
-                        business_hours_updated_at = COALESCE(?, business_hours_updated_at)
-                    WHERE id = ?
-                    """,
-                    (
-                        name.strip(),
-                        category,
-                        area,
-                        tabelog_url.strip() if tabelog_url and tabelog_url.strip() else None,
-                        google_maps_url.strip() if google_maps_url and google_maps_url.strip() else None,
-                        image_url.strip() if image_url and image_url.strip() else None,
-                        comments.strip(),
-                        json.dumps(clean_keywords, ensure_ascii=False),
-                        recommended_by.strip() if recommended_by and recommended_by.strip() else None,
-                        lunch_budget_text,
-                        lunch_budget_min,
-                        lunch_budget_max,
-                        dinner_budget_text,
-                        dinner_budget_min,
-                        dinner_budget_max,
-                        price_updated_at,
-                        business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
-                        business_hours_updated_at,
-                        restaurant_id,
-                    ),
+                    f"UPDATE restaurants SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
                 )
                 self._set_tags(conn, restaurant_id, clean_keywords)
                 return restaurant_id
@@ -760,9 +963,11 @@ class RestaurantDB:
                     keywords_json, source_channel_id, source_message_id, created_by, recommended_by,
                     lunch_budget_text, lunch_budget_min, lunch_budget_max,
                     dinner_budget_text, dinner_budget_min, dinner_budget_max, price_updated_at,
-                    business_hours_text, business_hours_updated_at
+                    business_hours_text, business_hours_updated_at,
+                    visit_status, latitude, longitude, business_hours_json,
+                    tabelog_status, tabelog_status_checked_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     restaurant_id,
@@ -785,6 +990,24 @@ class RestaurantDB:
                     price_updated_at,
                     business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
                     business_hours_updated_at,
+                    normalize_visit_status(visit_status) if visit_status is not _UNSET else "wishlist",  # type: ignore[arg-type]
+                    lat,
+                    lng,
+                    (
+                        business_hours_json.strip()
+                        if business_hours_json is not _UNSET
+                        and isinstance(business_hours_json, str)
+                        and business_hours_json.strip()
+                        else None
+                    ),
+                    normalize_tabelog_status(tabelog_status) if tabelog_status is not _UNSET else "open",  # type: ignore[arg-type]
+                    (
+                        tabelog_status_checked_at.strip()
+                        if tabelog_status_checked_at is not _UNSET
+                        and isinstance(tabelog_status_checked_at, str)
+                        and tabelog_status_checked_at.strip()
+                        else None
+                    ),
                 ),
             )
             new_id = int(cur.lastrowid)
@@ -888,6 +1111,22 @@ class RestaurantDB:
                   AND trim(tabelog_url) != ''
                   AND business_hours_updated_at IS NULL
                 ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return self._rows_to_restaurants(conn, rows)
+
+    def restaurants_for_tabelog_patrol(self, limit: int = 10) -> list[Restaurant]:
+        """取得有食べログ URL 的餐廳，優先巡檢最久未檢查的項目。"""
+
+        with self.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM restaurants
+                WHERE tabelog_url IS NOT NULL
+                  AND trim(tabelog_url) != ''
+                ORDER BY COALESCE(tabelog_status_checked_at, '') ASC, id ASC
                 LIMIT ?
                 """,
                 (limit,),
@@ -1270,6 +1509,12 @@ class RestaurantDB:
             price_updated_at=row["price_updated_at"],
             business_hours_text=row["business_hours_text"],
             business_hours_updated_at=row["business_hours_updated_at"],
+            visit_status=normalize_visit_status(row["visit_status"]),
+            latitude=row["latitude"],
+            longitude=row["longitude"],
+            business_hours_json=row["business_hours_json"],
+            tabelog_status=normalize_tabelog_status(row["tabelog_status"]),
+            tabelog_status_checked_at=row["tabelog_status_checked_at"],
         )
 
     @staticmethod
