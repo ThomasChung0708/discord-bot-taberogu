@@ -1,6 +1,7 @@
 """Offline tests for coordinate extraction and Tabelog closure/relocation/pause patrol."""
 
 import json
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -32,15 +33,22 @@ def fake_http_response(
     *,
     status_code: int = 200,
     url: str = TABELOG_URL,
+    json_payload: object = None,
 ) -> SimpleNamespace:
     def raise_for_status() -> None:
         if status_code >= 400:
             raise requests.HTTPError(f"HTTP {status_code}")
 
+    def json_fn() -> object:
+        if json_payload is not None:
+            return json_payload
+        return json.loads(html) if html else {}
+
     return SimpleNamespace(
         status_code=status_code,
         text=html,
         url=url,
+        json=json_fn,
         raise_for_status=raise_for_status,
     )
 
@@ -103,6 +111,132 @@ class GoogleMapsCoordinateTests(unittest.TestCase):
         self.assertIsNone(extractor._validate_coordinates(True, 139.7))
         self.assertEqual(extractor._validate_coordinates(0.0, 139.7), (0.0, 139.7))
         self.assertEqual(extractor._validate_coordinates(-90.0, -180.0), (-90.0, -180.0))
+
+    def test_fetch_google_maps_coordinates_direct_url_makes_zero_http_calls(self):
+        direct_url = "https://www.google.com/maps/place/Tokyo/@35.681236,139.767125,17z"
+        plain_search = "https://www.google.com/maps/search/?api=1&query=Ramen"
+        with patch.object(
+            extractor.requests,
+            "get",
+            side_effect=AssertionError("should not make HTTP request"),
+        ):
+            self.assertEqual(
+                extractor.fetch_google_maps_coordinates(direct_url),
+                (35.681236, 139.767125),
+            )
+            self.assertIsNone(extractor.fetch_google_maps_coordinates(plain_search))
+            self.assertIsNone(extractor.fetch_google_maps_coordinates(None))
+
+    def test_fetch_google_maps_coordinates_follows_short_link_and_ignores_staticmap_html(self):
+        short_url = "https://maps.app.goo.gl/RedirectCoord123"
+        redirect_url = "https://www.google.com/maps/place/Test/@35.658034,139.701636,16z"
+        with patch.object(
+            extractor.requests,
+            "get",
+            return_value=fake_http_response("<html></html>", url=redirect_url),
+        ) as mock_get:
+            self.assertEqual(
+                extractor.fetch_google_maps_coordinates(short_url, timeout=6),
+                (35.658034, 139.701636),
+            )
+            mock_get.assert_called_once()
+            self.assertEqual(mock_get.call_args.kwargs["timeout"], 6)
+            self.assertTrue(mock_get.call_args.kwargs["allow_redirects"])
+            self.assertEqual(mock_get.call_args.kwargs["headers"], extractor.TABELOG_HEADERS)
+
+        # Oregon us-west1 default staticmap viewport in og:image must NEVER be scraped as coordinates
+        oregon_html = """<!doctype html><html><head>
+        <meta property="og:image" content="https://maps.google.com/maps/api/staticmap?center=45.263187,-121.0885805&amp;zoom=7" />
+        </head><body></body></html>"""
+        query_redirect = "https://www.google.com/maps?q=Sushi+Ginza+Tokyo&ftid=0x60188be5a1234567:0x1"
+        with patch.object(
+            extractor.requests,
+            "get",
+            return_value=fake_http_response(oregon_html, url=query_redirect),
+        ):
+            self.assertIsNone(extractor.fetch_google_maps_coordinates("https://maps.app.goo.gl/OregonTrap"))
+            self.assertIsNone(extractor.fetch_google_maps_coordinates("https://goo.gl/maps/OregonTrap"))
+            self.assertEqual(extractor.extract_google_maps_query(query_redirect), "Sushi Ginza Tokyo")
+
+        with patch.object(extractor.requests, "get", side_effect=requests.Timeout("timed out")):
+            self.assertIsNone(extractor.fetch_google_maps_coordinates("https://maps.app.goo.gl/TimedOut"))
+
+    def test_geocode_place_coordinates_offline_when_key_empty_and_uses_places_essentials_header(self):
+        with patch.dict(os.environ, {"GOOGLE_MAPS_SERVER_API_KEY": ""}, clear=False), \
+             patch.object(extractor.requests, "post", side_effect=AssertionError("must stay offline")), \
+             patch.object(extractor.requests, "get", side_effect=AssertionError("must stay offline")):
+            self.assertIsNone(extractor.geocode_place_coordinates("銀座壽司 東京"))
+            self.assertIsNone(extractor.geocode_place_coordinates("", api_key="server-key-123"))
+
+        places_payload = {"places": [{"location": {"latitude": 35.671712, "longitude": 139.764921}}]}
+        with patch.dict(os.environ, {"GOOGLE_MAPS_SERVER_API_KEY": "env-server-key"}, clear=False), \
+             patch.object(
+                 extractor.requests,
+                 "post",
+                 return_value=fake_http_response(json_payload=places_payload),
+             ) as mock_post, \
+             patch.object(
+                 extractor.requests,
+                 "get",
+                 side_effect=AssertionError("should not call Geocoding API when Places succeeds"),
+             ):
+            coords = extractor.geocode_place_coordinates("銀座壽司 東京", timeout=7)
+
+        self.assertEqual(coords, (35.671712, 139.764921))
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0], "https://places.googleapis.com/v1/places:searchText")
+        self.assertEqual(
+            mock_post.call_args.kwargs["headers"],
+            {
+                "X-Goog-Api-Key": "env-server-key",
+                "X-Goog-FieldMask": "places.location",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(
+            mock_post.call_args.kwargs["json"],
+            {"textQuery": "銀座壽司 東京", "regionCode": "JP", "languageCode": "ja"},
+        )
+        self.assertEqual(mock_post.call_args.kwargs["timeout"], 7)
+
+    def test_geocode_place_coordinates_falls_back_to_geocoding_api_and_validates(self):
+        geocode_payload = {
+            "status": "OK",
+            "results": [{"geometry": {"location": {"lat": 35.689487, "lng": 139.691706}}}],
+        }
+        with patch.object(
+            extractor.requests,
+            "post",
+            return_value=fake_http_response(json_payload={"places": []}),
+        ) as mock_post, \
+             patch.object(
+                 extractor.requests,
+                 "get",
+                 return_value=fake_http_response(json_payload=geocode_payload),
+             ) as mock_get:
+            coords = extractor.geocode_place_coordinates("新宿拉麵 新宿", api_key="srv-key", timeout=5)
+
+        self.assertEqual(coords, (35.689487, 139.691706))
+        mock_post.assert_called_once()
+        mock_get.assert_called_once()
+        self.assertEqual(mock_get.call_args.args[0], "https://maps.googleapis.com/maps/api/geocode/json")
+        self.assertEqual(
+            mock_get.call_args.kwargs["params"],
+            {"address": "新宿拉麵 新宿", "region": "jp", "language": "ja", "key": "srv-key"},
+        )
+        self.assertEqual(mock_get.call_args.kwargs["timeout"], 5)
+
+        # Reject invalid (0,0) coordinates from both endpoints
+        with patch.object(
+            extractor.requests,
+            "post",
+            return_value=fake_http_response(json_payload={"places": [{"location": {"latitude": 0.0, "longitude": 0.0}}]}),
+        ), patch.object(
+            extractor.requests,
+            "get",
+            return_value=fake_http_response(json_payload={"results": [{"geometry": {"location": {"lat": 95.0, "lng": 139.0}}}]}),
+        ):
+            self.assertIsNone(extractor.geocode_place_coordinates("Zero Place", api_key="srv-key"))
 
 
 class TabelogCoordinateTests(unittest.TestCase):
@@ -447,6 +581,72 @@ class ExtractRestaurantIntegrationTests(unittest.TestCase):
         self.assertEqual(result.name, "Short Shop")
         self.assertEqual((result.latitude, result.longitude), (35.658034, 139.701636))
         self.assertEqual(result.tabelog_status, "paused")
+
+    def test_extract_restaurant_falls_back_to_places_geocode_and_ignores_oregon_staticmap(self):
+        short_url = "https://maps.app.goo.gl/QueryOnlyRedirect"
+        resolved_url = "https://www.google.com/maps?q=Menya+Test+Shinjuku+Tokyo&ftid=0x60188c0000000001:0x2"
+        oregon_html = """<!doctype html><html><head>
+        <meta property="og:image" content="https://maps.google.com/maps/api/staticmap?center=45.263187,-121.0885805&amp;zoom=7" />
+        </head><body></body></html>"""
+        client = fake_llm_client({
+            "name": "麺屋テスト",
+            "category": "拉麵",
+            "area": "新宿",
+            "comments": "Places Essentials fallback",
+            "keywords": ["拉麵"],
+            "reason": "ok",
+        })
+        requested_urls: list[str] = []
+
+        def fake_get(url: str, **kwargs):
+            requested_urls.append(url)
+            if url == short_url:
+                return fake_http_response(oregon_html, url=resolved_url)
+            return fake_http_response("Forbidden", status_code=403, url=url)
+
+        places_payload = {"places": [{"location": {"latitude": 35.689487, "longitude": 139.691706}}]}
+        with patch.dict(os.environ, {"GOOGLE_MAPS_SERVER_API_KEY": "server-key-xyz"}, clear=False), \
+             patch.object(extractor.requests, "get", side_effect=fake_get), \
+             patch.object(
+                 extractor.requests,
+                 "post",
+                 return_value=fake_http_response(json_payload=places_payload),
+             ) as mock_post:
+            result = extractor.extract_restaurant(
+                client=client,
+                model="test-model",
+                messages=[
+                    extractor.MessageSnippet(
+                        author="Alice",
+                        content=f"{short_url} {TABELOG_URL}",
+                        attachment_urls=[],
+                    )
+                ],
+            )
+
+        self.assertEqual(requested_urls, [short_url, TABELOG_URL])
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["X-Goog-FieldMask"], "places.location")
+        self.assertEqual(mock_post.call_args.kwargs["json"]["textQuery"], "Menya Test Shinjuku Tokyo")
+        self.assertEqual((result.latitude, result.longitude), (35.689487, 139.691706))
+
+        # Without GOOGLE_MAPS_SERVER_API_KEY, stays None (does NOT return Oregon 45.26, -121.08)
+        with patch.dict(os.environ, {"GOOGLE_MAPS_SERVER_API_KEY": ""}, clear=False), \
+             patch.object(extractor.requests, "get", side_effect=fake_get), \
+             patch.object(extractor.requests, "post", side_effect=AssertionError("must stay offline")):
+            result_no_key = extractor.extract_restaurant(
+                client=client,
+                model="test-model",
+                messages=[
+                    extractor.MessageSnippet(
+                        author="Alice",
+                        content=f"{short_url} {TABELOG_URL}",
+                        attachment_urls=[],
+                    )
+                ],
+            )
+        self.assertIsNone(result_no_key.latitude)
+        self.assertIsNone(result_no_key.longitude)
 
     def test_extraction_result_defaults_backward_compatible(self):
         result = extractor.ExtractionResult(

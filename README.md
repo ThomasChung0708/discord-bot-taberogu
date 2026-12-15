@@ -38,6 +38,8 @@ GOOGLE_SHEETS_ID=你的 Google Sheet ID
 GOOGLE_SERVICE_ACCOUNT_FILE=service-account.json
 GOOGLE_SHEETS_WORKSHEET=restaurants
 GOOGLE_MY_MAPS_URL=你的 Google My Maps 分享網址
+GOOGLE_MAPS_API_KEY=
+GOOGLE_MAPS_SERVER_API_KEY=
 ADMIN_PASSWORD=管理後台密碼
 SESSION_SECRET=自行產生並保存的隨機金鑰
 PUBLIC_WEB_URL=https://discord-bottaberogudb.org/
@@ -135,6 +137,8 @@ bot 會把目前資料庫備份成 `.sqlite3` 檔案傳給執行指令的人。�
 這不是 Google 或食べログ官方 API，所以可能會有找不到或找到錯誤候選的情況。找不到時仍會保存餐廳基本資料，之後可以用 `/edit_restaurant` 或管理後台補上正確食べログ網址。
 
 ## 關於共享地圖
+
+`/map` 支援互動地圖與店家索引：若在 `.env` 設定選用的 `GOOGLE_MAPS_API_KEY`，`/map` 會啟用原生 Google Maps JavaScript API 渲染地圖與標記；若未設定或載入失敗，會自動退回內建紙本風格互動地圖。另可選設 `GOOGLE_MAPS_SERVER_API_KEY`，於抽店或後台補抓座標時透過官方 Google Places Essentials（`places.location`）與 Geocoding API 補齊缺漏經緯度。
 
 目前每筆資料會自動產生 Google Maps 搜尋連結，也可以用 `/export_map_csv` 匯出後匯入 Google My Maps。真正直接寫入 Google My Maps 沒有穩定官方 API，建議下一步做其中一種：
 

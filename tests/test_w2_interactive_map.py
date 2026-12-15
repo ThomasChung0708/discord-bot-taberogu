@@ -113,6 +113,8 @@ function buildMapEnv({
   categories = [],
   search = '',
   embedSrc = '',
+  googleMapsApiKey = '',
+  googleMapsMock = null,
   geolocation = undefined,
   language = 'zh',
 } = {}) {
@@ -124,8 +126,16 @@ function buildMapEnv({
     nodes.set(match[1], el);
   }
   nodes.get('myMapsFrame').setAttribute('src', embedSrc);
+  nodes.get('mapContainer').dataset.googleMapsApiKey = googleMapsApiKey;
+  nodes.get('googleMapCanvas').hidden = true;
   const docHandlers = {};
   const winHandlers = {};
+  const injectedScripts = [];
+  const head = {
+    children: injectedScripts,
+    appendChild(node) { injectedScripts.push(node); return node; },
+    append(...items) { injectedScripts.push(...items); },
+  };
   const storage = new Map([['tabelogLanguage', language]]);
   const replacedUrls = [];
   const zhBtn = makeNode('button');
@@ -135,7 +145,8 @@ function buildMapEnv({
 
   const document = {
     documentElement: {},
-    body: {dataset: {page: 'map'}},
+    head,
+    body: {dataset: {page: 'map'}, appendChild(node) { injectedScripts.push(node); return node; }},
     getElementById(id) {
       assert(nodes.has(id), `Unknown node #${id}`);
       return nodes.get(id);
@@ -155,6 +166,9 @@ function buildMapEnv({
   const windowObj = {
     addEventListener(type, fn) { (winHandlers[type] ??= []).push(fn); },
   };
+  if (googleMapsMock) {
+    windowObj.google = {maps: googleMapsMock};
+  }
   const location = {
     href: `http://fixture/map${search}`,
     search,
@@ -202,8 +216,108 @@ function buildMapEnv({
     get: id => nodes.get(id),
     context,
     replacedUrls,
+    injectedScripts,
     langButtons: {zh: zhBtn, ja: jaBtn},
   };
+}
+
+function createGoogleMapsMock() {
+  const state = {
+    maps: [],
+    markers: [],
+    infoWindows: [],
+    boundsCalls: [],
+  };
+
+  class Point {
+    constructor(x, y) { this.x = x; this.y = y; }
+  }
+
+  class LatLngBounds {
+    constructor() { this.points = []; }
+    extend(pt) { this.points.push(pt); }
+  }
+
+  class Map {
+    constructor(canvas, opts) {
+      this.canvas = canvas;
+      this.opts = opts;
+      this.center = {...opts.center};
+      this.zoom = opts.zoom;
+      this.listeners = {};
+      this.panCalls = [];
+      this.zoomCalls = [];
+      this.fitBoundsCalls = [];
+      state.maps.push(this);
+    }
+    addListener(event, fn) { (this.listeners[event] ??= []).push(fn); }
+    emit(event) { for (const fn of this.listeners[event] || []) fn(); }
+    getCenter() { return {lat: () => this.center.lat, lng: () => this.center.lng}; }
+    setCenter(pos) { this.center = {...pos}; this.emit('center_changed'); }
+    panTo(pos) { this.panCalls.push(pos); this.center = {...pos}; this.emit('center_changed'); }
+    getZoom() { return this.zoom; }
+    setZoom(z) { this.zoomCalls.push(z); this.zoom = z; this.emit('zoom_changed'); }
+    fitBounds(bounds) {
+      this.fitBoundsCalls.push(bounds);
+      state.boundsCalls.push(bounds);
+      if (bounds.points.length === 1) {
+        this.center = {...bounds.points[0]};
+        this.zoom = 20;
+      } else if (bounds.points.length > 1) {
+        const avgLat = bounds.points.reduce((s, p) => s + p.lat, 0) / bounds.points.length;
+        const avgLng = bounds.points.reduce((s, p) => s + p.lng, 0) / bounds.points.length;
+        this.center = {lat: avgLat, lng: avgLng};
+        this.zoom = 13;
+      }
+      this.emit('center_changed');
+      this.emit('zoom_changed');
+    }
+  }
+
+  class Marker {
+    constructor(opts) {
+      this.opts = opts;
+      this.position = opts.position;
+      this.map = opts.map;
+      this.title = opts.title;
+      this.icon = opts.icon;
+      this.zIndex = opts.zIndex;
+      this.listeners = {};
+      state.markers.push(this);
+    }
+    setMap(map) { this.map = map; }
+    addListener(event, fn) { (this.listeners[event] ??= []).push(fn); }
+    trigger(event) { for (const fn of this.listeners[event] || []) fn(); }
+  }
+
+  class InfoWindow {
+    constructor() {
+      this.content = null;
+      this.isOpen = false;
+      this.anchor = null;
+      this.openCalls = 0;
+      this.closeCalls = 0;
+      state.infoWindows.push(this);
+    }
+    setContent(node) { this.content = node; }
+    open(map, anchor) { this.isOpen = true; this.map = map; this.anchor = anchor; this.openCalls += 1; }
+    close() { this.isOpen = false; this.anchor = null; this.closeCalls += 1; }
+  }
+
+  const maps = {
+    Map,
+    Marker,
+    InfoWindow,
+    LatLngBounds,
+    Point,
+    SymbolPath: {CIRCLE: 'CIRCLE'},
+    event: {
+      addListenerOnce(target, event, fn) {
+        if (event === 'idle') fn();
+      },
+    },
+  };
+  return {maps, state};
 }
 
 const FIXTURE_SHOPS = [
@@ -481,6 +595,161 @@ async function runAll() {
     assert(env.get('mapNotice').textContent.includes('位置情報を利用できません'));
   }
 
+  // 7. Google Maps JS API mode: init, markers styling, DOM InfoWindow, two-way sync, filters, toolbar & nearMe
+  {
+    const gm = createGoogleMapsMock();
+    const geoOk = {
+      getCurrentPosition(success) {
+        success({coords: {latitude: 35.6585, longitude: 139.7010}});
+      },
+    };
+    const env = buildMapEnv({
+      shops: FIXTURE_SHOPS,
+      googleMapsApiKey: 'test-key-123',
+      googleMapsMock: gm.maps,
+      geolocation: geoOk,
+    });
+    await settle();
+
+    assert.equal(env.injectedScripts.length, 0, 'Preloaded window.google.maps.Map skips duplicate script injection');
+    assert.equal(gm.state.maps.length, 1, 'Creates one google.maps.Map');
+    const gmap = gm.state.maps[0];
+    assert.equal(gmap.canvas.id, 'googleMapCanvas');
+    assert.equal(gmap.opts.mapTypeControl, false);
+    assert.equal(gmap.opts.streetViewControl, true);
+    assert.equal(gmap.opts.fullscreenControl, true);
+    assert.equal(gmap.opts.zoomControl, true);
+    assert.equal(gmap.opts.gestureHandling, 'greedy');
+    assert.equal(env.get('googleMapCanvas').hidden, false, 'Shows #googleMapCanvas');
+    assert.equal(env.get('mapTiles').hidden, true, 'Hides #mapTiles in Google Maps mode');
+    assert.equal(env.get('mapPins').hidden, true, 'Hides #mapPins in Google Maps mode');
+    assert(env.get('interactiveMap').classList.contains('is-google-map'));
+    assert.equal(collectText(env.get('mapAttribution')).trim(), 'Google Maps');
+
+    const activeMarkers = () => gm.state.markers.filter(m => m.map === gmap && m.icon.path !== 'CIRCLE');
+    assert.equal(activeMarkers().length, 4, 'Renders 4 coordinate markers');
+    const byTitle = title => activeMarkers().find(m => m.title === title);
+    const ginza = byTitle('銀座壽司');
+    const shinjuku = byTitle('新宿拉麵');
+    const shibuya = byTitle('澀谷咖啡');
+    assert.equal(ginza.icon.fillColor, '#4f6147', 'Visited marker is matcha');
+    assert.equal(ginza.icon.scale, 1.4);
+    assert.equal(ginza.icon.anchor.x, 12);
+    assert.equal(ginza.icon.anchor.y, 22);
+    assert.equal(shinjuku.icon.fillColor, '#c53929', 'Wishlist marker is red');
+    assert.equal(shinjuku.icon.scale, 1.4);
+    assert.equal(shibuya.icon.fillColor, '#8a8175', 'Closed marker is muted grey');
+    assert.equal(shibuya.icon.scale, 1.25);
+
+    // Click marker -> selects shop, turns vermilion #993e2e scale 1.75 zIndex 100, opens real DOM InfoWindow, scrolls list
+    ginza.trigger('click');
+    await settle();
+    assert(env.replacedUrls.at(-1).includes('shop=1'));
+    const selectedGinza = byTitle('銀座壽司');
+    assert.equal(selectedGinza.icon.fillColor, '#993e2e');
+    assert.equal(selectedGinza.icon.scale, 1.75);
+    assert.equal(selectedGinza.zIndex, 100);
+
+    const iw = gm.state.infoWindows[0];
+    assert.equal(iw.isOpen, true);
+    assert.equal(typeof iw.content, 'object', 'InfoWindow receives real DOM node, not HTML string');
+    assert.equal(iw.content.tagName, 'DIV');
+    const iwText = collectText(iw.content);
+    assert(iwText.includes('銀座壽司'));
+    assert(iwText.includes('已吃過'));
+    assert(iwText.includes('銀座 · 壽司'));
+    assert(iwText.includes('￥5,000'));
+    assert(iwText.includes('￥15,000'));
+    const iwLinks = findAll(iw.content, n => n.tagName === 'A');
+    assert(iwLinks.some(a => a.href.includes('maps.google.com')));
+    assert(iwLinks.some(a => a.href.includes('tabelog.com')));
+    assert(iwLinks.some(a => a.href === '/?shop=1'));
+    const entry1 = env.get('mapList').children.find(e => e.dataset.shopId === '1');
+    assert(entry1.scrolled > 0, 'Marker click scrolls matching #mapList row');
+
+    // Click 選取 in #mapList -> panTo + zoom >= 16 + opens InfoWindow on marker
+    gmap.setZoom(12);
+    const shop2Btn = findAll(env.get('mapList').children.find(e => e.dataset.shopId === '2'), n => n.tagName === 'BUTTON')[0];
+    await fire(shop2Btn, 'click');
+    assert.equal(gmap.panCalls.at(-1).lat, 35.6895);
+    assert.equal(gmap.panCalls.at(-1).lng, 139.6917);
+    assert(gmap.getZoom() >= 16, 'List select zooms Google Map to at least 16');
+    assert.equal(iw.isOpen, true);
+    assert(collectText(iw.content).includes('新宿拉麵'));
+
+    // Zoom toolbar controls delegate to gmap.setZoom
+    const zoomBefore = gmap.getZoom();
+    await fire(env.get('zoomIn'), 'click');
+    assert.equal(gmap.getZoom(), zoomBefore + 1);
+    await fire(env.get('zoomOut'), 'click');
+    assert.equal(gmap.getZoom(), zoomBefore);
+
+    // Filter changes remove filtered-out markers cleanly and close InfoWindow when selected shop filtered out
+    env.get('mapVisitStatus').value = 'visited';
+    await fire(env.get('mapVisitStatus'), 'change');
+    assert.equal(activeMarkers().length, 1);
+    assert.equal(activeMarkers()[0].title, '銀座壽司');
+    assert.equal(iw.isOpen, false, 'InfoWindow closes when selected shop is filtered out');
+
+    // Single-pin fitAllPins calls fitBounds and clamps zoom to 15
+    await fire(env.get('fitAllPins'), 'click');
+    assert(gmap.fitBoundsCalls.length >= 1);
+    assert.equal(gmap.getZoom(), 15, 'Single-pin fitAllPins clamps zoom at 15');
+
+    // Clear visit filter and test #nearMe: blue circle marker, distance sort, panTo nearest
+    env.get('mapVisitStatus').value = '';
+    await fire(env.get('mapVisitStatus'), 'change');
+    await fire(env.get('nearMe'), 'click');
+    const userMarkers = gm.state.markers.filter(m => m.map === gmap && m.icon.path === 'CIRCLE');
+    assert.equal(userMarkers.length, 1, 'Plots user-location blue circle marker');
+    assert.equal(userMarkers[0].icon.fillColor, '#1a73e8');
+    assert.deepEqual(env.get('mapList').children.map(e => e.dataset.shopId), ['3', '2', '1', '4', '5']);
+    assert.equal(gmap.panCalls.at(-1).lat, 35.658);
+    assert.equal(gmap.panCalls.at(-1).lng, 139.7016);
+
+    // Trigger window.gm_authFailure -> clean fallback to built-in slippy map with polite bilingual notice
+    env.context.window.gm_authFailure();
+    await settle();
+    assert.equal(env.get('googleMapCanvas').hidden, true);
+    assert.equal(env.get('mapTiles').hidden, false);
+    assert.equal(env.get('mapPins').hidden, false);
+    assert.equal(env.get('interactiveMap').classList.contains('is-google-map'), false);
+    assert.equal(env.get('mapPins').children.filter(n => n.dataset.shopId).length, 4, 'Slippy pins restored');
+    assert(collectText(env.get('mapAttribution')).includes('OpenStreetMap'));
+    // Clear geoStatus by triggering fallback in a fresh env to verify bilingual fallback notice directly
+  }
+
+  // 8. Dynamic script loading URL + script.onerror & gm_authFailure bilingual fallback notices
+  {
+    const env = buildMapEnv({
+      shops: FIXTURE_SHOPS,
+      googleMapsApiKey: 'AIzaTest+Key',
+      language: 'ja',
+    });
+    await settle();
+    assert.equal(env.injectedScripts.length, 1, 'Injects dynamic Google Maps script');
+    const script = env.injectedScripts[0];
+    assert.equal(script.async, true);
+    assert(script.src.includes('https://maps.googleapis.com/maps/api/js?key=AIzaTest%2BKey'));
+    assert(script.src.includes('v=weekly'));
+    assert(script.src.includes('language=ja'));
+    assert(script.src.includes('region=JP'));
+
+    // Simulate script.onerror -> polite Japanese fallback notice + slippy map active
+    script.onerror();
+    await settle();
+    assert.equal(env.get('googleMapCanvas').hidden, true);
+    assert.equal(env.get('mapTiles').hidden, false);
+    assert.equal(env.get('mapPins').hidden, false);
+    assert(env.get('mapNotice').textContent.includes('Google Maps'));
+    assert(env.get('mapNotice').textContent.includes('内蔵インタラクティブ地図'));
+    assert(env.get('mapPins').children.length === 4);
+
+    // Switch language to zh -> fallback notice updates to Traditional Chinese
+    await fire(env.langButtons.zh, 'click');
+    assert(env.get('mapNotice').textContent.includes('內建互動地圖'));
+  }
+
   console.log(JSON.stringify({ok: true}));
 }
 
@@ -506,7 +775,9 @@ class InteractiveMapTests(unittest.TestCase):
         html = response.text
         for required in (
             'id="mapContainer"',
+            'data-google-maps-api-key=""',
             'id="interactiveMap"',
+            'id="googleMapCanvas"',
             'id="mapTiles"',
             'id="mapPins"',
             'id="zoomIn"',
@@ -530,7 +801,87 @@ class InteractiveMapTests(unittest.TestCase):
         ):
             self.assertIn(required, html)
         self.assertNotIn("__MY_MAPS_EMBED_URL__", html)
+        self.assertNotIn("__GOOGLE_MAPS_API_KEY__", html)
+        self.assertNotIn("maps.googleapis.com", html)
         self.assertNotIn("backdrop-filter", html)
+
+    def test_map_google_maps_api_key_substitution_and_escaping(self):
+        with patch.object(self.admin, "GOOGLE_MAPS_API_KEY", 'AIza-demo"key<&>'):
+            response = self.client.get("/map")
+        self.assertEqual(response.status_code, 200)
+        html = response.text
+        self.assertIn('data-google-maps-api-key="AIza-demo&quot;key&lt;&amp;&gt;"', html)
+        self.assertNotIn("__GOOGLE_MAPS_API_KEY__", html)
+        self.assertIn('id="myMapsFrame"', html)
+        self.assertIn('id="googleMapCanvas"', html)
+        self.assertNotIn("maps.googleapis.com", html)
+        self.assertIn("__GOOGLE_MAPS_API_KEY__", self.admin.MAP_HTML)
+
+    def test_patrol_and_enrich_hours_use_geocode_fallback_when_server_key_configured(self):
+        from extractor import BusinessHoursInfo, TabelogStatusResult
+
+        shop_id = self.db.add_restaurant(
+            name="銀座壽司測試",
+            category="壽司",
+            area="銀座",
+            tabelog_url="https://tabelog.com/tokyo/A1301/A130101/13090001/",
+            google_maps_url="https://www.google.com/maps?q=Ginza+Sushi+Chuo+Tokyo",
+            comments="測試",
+            keywords=["壽司"],
+            source_channel_id=1,
+            source_message_id=2,
+            created_by="tester",
+        )
+        shop_id_2 = self.db.add_restaurant(
+            name="新宿拉麵測試",
+            category="拉麵",
+            area="新宿",
+            tabelog_url="https://tabelog.com/tokyo/A1304/A130401/13090002/",
+            google_maps_url=None,
+            comments="測試",
+            keywords=["拉麵"],
+            source_channel_id=1,
+            source_message_id=3,
+            created_by="tester",
+        )
+        split.Round3SplitTests.login(self)
+
+        # Patrol uses geocode_place_coordinates as final fallback when GOOGLE_MAPS_SERVER_API_KEY is set
+        geocode_calls = []
+
+        def fake_geocode(query, *, api_key=None, timeout=8):
+            geocode_calls.append((query, api_key))
+            if "Ginza" in (query or ""):
+                return (35.6717, 139.7649)
+            return (35.6895, 139.6917)
+
+        with patch.object(self.admin, "GOOGLE_MAPS_SERVER_API_KEY", "srv-key-patrol"), \
+             patch.object(self.admin, "check_tabelog_status", return_value=TabelogStatusResult(status="open")), \
+             patch.object(self.admin, "fetch_tabelog_coordinates", return_value=None), \
+             patch.object(self.admin, "geocode_place_coordinates", side_effect=fake_geocode):
+            resp = self.client.post("/api/patrol-tabelog", json={"limit": 1})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["coords_updated"], 1)
+        self.assertEqual(geocode_calls, [("Ginza Sushi Chuo Tokyo", "srv-key-patrol")])
+        shop1 = self.db.get(shop_id)
+        self.assertEqual((shop1.latitude, shop1.longitude), (35.6717, 139.7649))
+
+        # Enrich-hours also falls back to geocode_place_coordinates using name + area
+        geocode_calls.clear()
+        with patch.object(self.admin, "GOOGLE_MAPS_SERVER_API_KEY", "srv-key-enrich"), \
+             patch.object(
+                 self.admin,
+                 "fetch_tabelog_business_hours",
+                 return_value=BusinessHoursInfo(business_hours_text="11:00 - 20:00", business_hours_updated_at="2026-12-15T00:00:00Z"),
+             ), \
+             patch.object(self.admin, "fetch_tabelog_coordinates", return_value=None), \
+             patch.object(self.admin, "geocode_place_coordinates", side_effect=fake_geocode):
+            resp2 = self.client.post("/api/enrich-hours", json={"limit": 5})
+        self.assertEqual(resp2.status_code, 200, resp2.text)
+        self.assertEqual(resp2.json()["coords_updated"], 1)
+        self.assertEqual(geocode_calls, [("新宿拉麵測試 新宿", "srv-key-enrich")])
+        shop2 = self.db.get(shop_id_2)
+        self.assertEqual((shop2.latitude, shop2.longitude), (35.6895, 139.6917))
 
     def test_map_shop_query_and_embed_substitution_in_secondary_drawer(self):
         configured = "https://www.google.com/maps/d/viewer?mid=w2-interactive-fixture&usp=sharing"

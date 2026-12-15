@@ -850,7 +850,134 @@ def normalize_price_text(text: str) -> str:
     return re.sub(r"\s+", "", text).replace("〜", "～")
 
 
-def resolve_google_maps_url(url: str | None) -> str | None:
+def _fetch_short_google_maps_final_url(url: str, *, timeout: int = 8) -> str | None:
+    try:
+        resp = requests.get(
+            url,
+            timeout=timeout,
+            allow_redirects=True,
+            headers=TABELOG_HEADERS,
+        )
+    except requests.RequestException:
+        return None
+    status_code = getattr(resp, "status_code", 200)
+    if isinstance(status_code, int) and status_code >= 400:
+        return None
+    final_url = getattr(resp, "url", None) or url
+    return str(final_url)
+
+
+def extract_google_maps_query(url: str | None) -> str | None:
+    """Extract a non-coordinate q=/query= search string from a Google Maps URL."""
+
+    if not url or not isinstance(url, str):
+        return None
+    parsed = urlparse(url.strip())
+    query = parse_qs(parsed.query)
+    for key in ("query", "q"):
+        for raw in query.get(key, ()):
+            cleaned = cleanup_place_name(raw)
+            if cleaned and _parse_coord_pair_text(cleaned) is None:
+                return cleaned
+    return None
+
+
+def fetch_google_maps_coordinates(
+    url: str | None,
+    timeout: int = 8,
+) -> tuple[float, float] | None:
+    """Resolve explicit coordinates from a Google Maps URL, following short links when needed.
+
+    Only explicit coordinates in the URL (!3d!4d, @lat,lng, or coordinate query params)
+    are accepted; Google Maps HTML (e.g. og:image staticmap defaults) is never scraped.
+    """
+
+    coords = extract_coordinates_from_google_maps_url(url)
+    if coords is not None:
+        return coords
+    safe_url = sanitize_url(url)
+    if not safe_url or not _is_short_google_maps_url(safe_url):
+        return None
+    final_url = _fetch_short_google_maps_final_url(safe_url, timeout=timeout)
+    if not final_url:
+        return None
+    return extract_coordinates_from_google_maps_url(final_url)
+
+
+def geocode_place_coordinates(
+    query: str | None,
+    *,
+    api_key: str | None = None,
+    timeout: int = 8,
+) -> tuple[float, float] | None:
+    """Geocode a place query via Google Places Essentials (places.location), falling back to Geocoding API."""
+
+    resolved_key = (os.getenv("GOOGLE_MAPS_SERVER_API_KEY", "") if api_key is None else api_key).strip()
+    cleaned_query = re.sub(r"\s+", " ", str(query or "")).strip()
+    if not resolved_key or not cleaned_query:
+        return None
+
+    try:
+        resp = requests.post(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={
+                "X-Goog-Api-Key": resolved_key,
+                "X-Goog-FieldMask": "places.location",
+                "Content-Type": "application/json",
+            },
+            json={
+                "textQuery": cleaned_query,
+                "regionCode": "JP",
+                "languageCode": "ja",
+            },
+            timeout=timeout,
+        )
+        status_code = getattr(resp, "status_code", 200)
+        if not (isinstance(status_code, int) and status_code >= 400):
+            payload = resp.json()
+            if isinstance(payload, dict):
+                for place in payload.get("places") or ():
+                    if not isinstance(place, dict):
+                        continue
+                    loc = place.get("location")
+                    if isinstance(loc, dict):
+                        coords = _validate_coordinates(loc.get("latitude"), loc.get("longitude"))
+                        if coords is not None:
+                            return coords
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+
+    try:
+        resp = requests.get(
+            "https://maps.googleapis.com/maps/api/geocode/json",
+            params={
+                "address": cleaned_query,
+                "region": "jp",
+                "language": "ja",
+                "key": resolved_key,
+            },
+            timeout=timeout,
+        )
+        status_code = getattr(resp, "status_code", 200)
+        if isinstance(status_code, int) and status_code >= 400:
+            return None
+        payload = resp.json()
+        if isinstance(payload, dict):
+            for result in payload.get("results") or ():
+                if not isinstance(result, dict):
+                    continue
+                geometry = result.get("geometry")
+                loc = geometry.get("location") if isinstance(geometry, dict) else None
+                if isinstance(loc, dict):
+                    coords = _validate_coordinates(loc.get("lat"), loc.get("lng"))
+                    if coords is not None:
+                        return coords
+    except (requests.RequestException, ValueError, TypeError):
+        return None
+    return None
+
+
+def resolve_google_maps_url(url: str | None, timeout: int = 8) -> str | None:
     """把 Google Maps 短網址展開。
 
     maps.app.goo.gl 這類短網址本身看不出店名，因此先用 HEAD/GET
@@ -859,22 +986,19 @@ def resolve_google_maps_url(url: str | None) -> str | None:
 
     if not url:
         return None
-    try:
-        resp = requests.get(
-            url,
-            timeout=5,
-            allow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1"},
-        )
-        return resp.url or url
-    except requests.RequestException:
-        return url
+    final_url = _fetch_short_google_maps_final_url(url, timeout=timeout)
+    return final_url or url
 
 
 def _is_short_google_maps_url(url: str | None) -> bool:
     if not url:
         return False
-    hostname = (urlparse(url.strip()).hostname or "").lower()
+    parsed = urlparse(url.strip())
+    hostname = (parsed.hostname or "").lower()
+    if hostname == "maps.app.goo.gl":
+        return True
+    if hostname == "goo.gl":
+        return parsed.path.lower().startswith("/maps")
     return hostname in SHORT_GOOGLE_MAPS_HOSTS
 
 
@@ -1097,9 +1221,11 @@ def extract_restaurant(
     tabelog_url = find_tabelog_url(combined)
     google_maps_url = find_google_maps_url(combined)
     resolved_google_maps_url = google_maps_url
+    short_gmaps_fetched = False
     if place_name_from_google_maps_url is _ORIG_PLACE_NAME_FROM_GOOGLE_MAPS_URL:
         if google_maps_url and _is_short_google_maps_url(google_maps_url):
             resolved_google_maps_url = resolve_google_maps_url(google_maps_url)
+            short_gmaps_fetched = True
         google_maps_place_name = (
             _parse_place_name_from_google_maps_url(resolved_google_maps_url)
             if resolved_google_maps_url
@@ -1196,6 +1322,15 @@ def extract_restaurant(
             coords = _parse_tabelog_coordinates_from_soup(soup) if soup is not None else None
         else:
             coords = fetch_tabelog_coordinates(tabelog_url)
+    if coords is None and not short_gmaps_fetched and google_maps_url and _is_short_google_maps_url(google_maps_url):
+        resolved_google_maps_url = resolve_google_maps_url(google_maps_url) or google_maps_url
+        coords = extract_coordinates_from_google_maps_url(resolved_google_maps_url)
+    if coords is None:
+        geocode_query = extract_google_maps_query(resolved_google_maps_url) or (
+            f"{name} {area or ''}".strip() if name else None
+        )
+        if geocode_query:
+            coords = geocode_place_coordinates(geocode_query)
     latitude, longitude = coords if coords is not None else (None, None)
 
     tabelog_soup = fetched_soups.get(tabelog_url) if tabelog_url else None

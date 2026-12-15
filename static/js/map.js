@@ -6,6 +6,10 @@
   const MAX_ZOOM = 18;
   const TILE_SIZE = 256;
   const MAX_LAT = 85.05112878;
+  const PIN_SVG_PATH = 'M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z';
+
+  const rawGoogleApiKey = ($('mapContainer')?.dataset?.googleMapsApiKey || '').trim();
+  const googleApiKey = rawGoogleApiKey && rawGoogleApiKey !== '__GOOGLE_MAPS_API_KEY__' ? rawGoogleApiKey : '';
 
   const state = {
     shops: [],
@@ -26,6 +30,14 @@
   const tileCache = new Map();
   let drag = null;
   let lastFiltered = [];
+  let googleMode = false;
+  let googleFallback = false;
+  let gmap = null;
+  let googleInfoWindow = null;
+  let googleUserMarker = null;
+  let googleBoundsFitted = false;
+  let infoWindowOpenId = null;
+  const googleMarkers = new Map();
 
   const frameEl = $('myMapsFrame');
   const embed = (frameEl && frameEl.getAttribute('src') || '').trim();
@@ -184,6 +196,10 @@
 
   function renderAttribution() {
     const node = $('mapAttribution');
+    if (googleMode) {
+      node.replaceChildren(el('span', '', 'Google Maps'));
+      return;
+    }
     node.replaceChildren(
       N.link('© OpenStreetMap', 'https://www.openstreetmap.org/copyright', true)
     );
@@ -333,6 +349,13 @@
       node.textContent = t('已取得目前位置，但目前篩選清單尚無座標店家。', '現在地を取得しましたが、座標付きの該当店舗がありません。');
       return;
     }
+    if (googleFallback) {
+      node.textContent = t(
+        'Google Maps 載入失敗，已自動切換為內建互動地圖。',
+        'Google Maps を読み込めなかったため、内蔵インタラクティブ地図に切り替えました。'
+      );
+      return;
+    }
     const pinnedCount = entries.filter(item => item.coords).length;
     if (state.phase === 'ready') {
       node.textContent = pinnedCount
@@ -457,12 +480,327 @@
     mapEl.dataset.zoom = String(view.zoom);
   }
 
-  function renderMapViewport(entries = lastFiltered) {
-    syncViewportData();
-    renderTiles();
-    renderPins(entries);
+  function syncZoomButtons() {
     $('zoomIn').disabled = view.zoom >= MAX_ZOOM;
     $('zoomOut').disabled = view.zoom <= MIN_ZOOM;
+  }
+
+  function buildGoogleMarkerStyle(shop, isSelected) {
+    const gm = window.google.maps;
+    const closed = shop.tabelog_status === 'closed';
+    const visited = visitStatusOf(shop) === 'visited';
+    let fillColor = '#c53929';
+    let scale = 1.4;
+    let zIndex = 20;
+    if (isSelected) {
+      fillColor = '#993e2e';
+      scale = 1.75;
+      zIndex = 100;
+    } else if (closed) {
+      fillColor = '#8a8175';
+      scale = 1.25;
+      zIndex = 10;
+    } else if (visited) {
+      fillColor = '#4f6147';
+      scale = 1.4;
+      zIndex = 20;
+    }
+    return {
+      zIndex,
+      icon: {
+        path: PIN_SVG_PATH,
+        fillColor,
+        fillOpacity: 1,
+        strokeColor: '#ffffff',
+        strokeWeight: 1.5,
+        scale,
+        anchor: new gm.Point(12, 22),
+      },
+    };
+  }
+
+  function buildInfoWindowContent(entry) {
+    const {shop, distanceKm} = entry;
+    const box = el('div', 'gm-shop-popup');
+    box.append(el('h4', 'gm-shop-title', shop.name));
+
+    const badges = el('div', 'map-badges');
+    badges.append(visitBadge(shop));
+    const statusBadge = tabelogStatusBadge(shop);
+    if (statusBadge) badges.append(statusBadge);
+    if (distanceKm != null) badges.append(el('span', 'map-badge is-distance', formatDistance(distanceKm)));
+    box.append(badges);
+
+    const metaText = [shop.area, shop.category].filter(Boolean).join(' · ');
+    if (metaText) box.append(el('p', 'meta gm-shop-meta', metaText));
+    box.append(el('p', 'meta gm-shop-budget price', budgetSummary(shop)));
+
+    const actions = el('div', 'actions gm-shop-actions');
+    actions.append(N.link(t('在 Google Maps 開啟', 'Google Maps で開く'), N.mapsUrl(shop), true));
+    if (N.safeUrl(shop.tabelog_url)) {
+      actions.append(N.link('食べログ', N.safeUrl(shop.tabelog_url), true));
+    }
+    actions.append(N.link(t('筆記／詳情', 'ノート／詳細'), `/?shop=${shop.id}`));
+    box.append(actions);
+    return box;
+  }
+
+  function closeGoogleInfoWindow() {
+    infoWindowOpenId = null;
+    if (googleInfoWindow && typeof googleInfoWindow.close === 'function') {
+      googleInfoWindow.close();
+    }
+  }
+
+  function openGoogleInfoWindow(shopId) {
+    if (!googleMode || !gmap || !googleInfoWindow) return;
+    const record = googleMarkers.get(String(shopId));
+    if (!record) {
+      closeGoogleInfoWindow();
+      return;
+    }
+    infoWindowOpenId = String(shopId);
+    googleInfoWindow.setContent(buildInfoWindowContent(record.entry));
+    googleInfoWindow.open(gmap, record.marker);
+  }
+
+  function clearGoogleMarkers() {
+    for (const {marker} of googleMarkers.values()) {
+      if (marker && typeof marker.setMap === 'function') marker.setMap(null);
+    }
+    googleMarkers.clear();
+  }
+
+  function renderGoogleUserMarker() {
+    if (!googleMode || !gmap) return;
+    if (googleUserMarker && typeof googleUserMarker.setMap === 'function') {
+      googleUserMarker.setMap(null);
+      googleUserMarker = null;
+    }
+    if (!view.userLocation) return;
+    const gm = window.google.maps;
+    googleUserMarker = new gm.Marker({
+      position: {lat: view.userLocation.lat, lng: view.userLocation.lng},
+      map: gmap,
+      title: t('目前位置', '現在地'),
+      zIndex: 90,
+      icon: {
+        path: gm.SymbolPath.CIRCLE,
+        scale: 8,
+        fillColor: '#1a73e8',
+        fillOpacity: 1,
+        strokeColor: '#ffffff',
+        strokeWeight: 2,
+      },
+    });
+  }
+
+  function renderGoogleMarkers(entries) {
+    if (!googleMode || !gmap) return;
+    const gm = window.google.maps;
+    clearGoogleMarkers();
+    entries.forEach(entry => {
+      const {shop, coords} = entry;
+      if (!coords) return;
+      const isSelected = String(shop.id) === state.selected;
+      const style = buildGoogleMarkerStyle(shop, isSelected);
+      const marker = new gm.Marker({
+        position: {lat: coords.lat, lng: coords.lng},
+        map: gmap,
+        title: shop.name,
+        icon: style.icon,
+        zIndex: style.zIndex,
+      });
+      if (typeof marker.addListener === 'function') {
+        marker.addListener('click', () => {
+          choose(shop.id, {pan: false, focusCard: true, scrollList: true, openInfo: true});
+        });
+      }
+      googleMarkers.set(String(shop.id), {marker, entry});
+    });
+    renderGoogleUserMarker();
+    if (infoWindowOpenId && googleMarkers.has(infoWindowOpenId)) {
+      const active = googleMarkers.get(infoWindowOpenId);
+      googleInfoWindow.setContent(buildInfoWindowContent(active.entry));
+      googleInfoWindow.open(gmap, active.marker);
+    } else if (infoWindowOpenId) {
+      closeGoogleInfoWindow();
+    }
+  }
+
+  function fitGoogleBounds(entries) {
+    if (!googleMode || !gmap) return;
+    const gm = window.google.maps;
+    const pinned = entries.filter(item => item.coords);
+    fitPins(entries);
+    if (!pinned.length) {
+      if (typeof gmap.setCenter === 'function') gmap.setCenter({lat: DEFAULT_CENTER.lat, lng: DEFAULT_CENTER.lng});
+      if (typeof gmap.setZoom === 'function') gmap.setZoom(DEFAULT_ZOOM);
+      syncViewportData();
+      syncZoomButtons();
+      return;
+    }
+    const bounds = new gm.LatLngBounds();
+    pinned.forEach(({coords}) => bounds.extend({lat: coords.lat, lng: coords.lng}));
+    if (typeof gmap.fitBounds === 'function') gmap.fitBounds(bounds);
+    if (pinned.length === 1) {
+      view.zoom = 15;
+      if (typeof gmap.setZoom === 'function') gmap.setZoom(15);
+      if (gm.event && typeof gm.event.addListenerOnce === 'function') {
+        gm.event.addListenerOnce(gmap, 'idle', () => {
+          if (typeof gmap.getZoom === 'function' && gmap.getZoom() > 15) gmap.setZoom(15);
+        });
+      }
+    }
+    syncViewportData();
+    syncZoomButtons();
+  }
+
+  function syncInitialGoogleView(entries) {
+    if (!googleMode || !gmap || googleBoundsFitted || state.phase !== 'ready') return;
+    googleBoundsFitted = true;
+    if (state.selected) {
+      const picked = entries.find(item => String(item.shop.id) === state.selected);
+      if (picked && picked.coords) {
+        view.centerLat = picked.coords.lat;
+        view.centerLng = picked.coords.lng;
+        view.zoom = Math.max(view.zoom, 15);
+        if (typeof gmap.panTo === 'function') gmap.panTo({lat: picked.coords.lat, lng: picked.coords.lng});
+        if (typeof gmap.setZoom === 'function') gmap.setZoom(view.zoom);
+        syncViewportData();
+        syncZoomButtons();
+        openGoogleInfoWindow(picked.shop.id);
+        return;
+      }
+    }
+    fitGoogleBounds(entries);
+  }
+
+  function initGoogleMap() {
+    if (gmap) return;
+    if (typeof window === 'undefined' || !window.google || !window.google.maps || typeof window.google.maps.Map !== 'function') {
+      fallbackToSlippyMap();
+      return;
+    }
+    const gm = window.google.maps;
+    const canvas = $('googleMapCanvas');
+    googleMode = true;
+    googleFallback = false;
+    canvas.hidden = false;
+    $('mapTiles').hidden = true;
+    $('mapPins').hidden = true;
+    $('interactiveMap').classList.add('is-google-map');
+
+    gmap = new gm.Map(canvas, {
+      center: {lat: view.centerLat, lng: view.centerLng},
+      zoom: view.zoom,
+      mapTypeControl: false,
+      streetViewControl: true,
+      fullscreenControl: true,
+      zoomControl: true,
+      gestureHandling: 'greedy',
+    });
+    googleInfoWindow = new gm.InfoWindow();
+
+    if (typeof gmap.addListener === 'function') {
+      gmap.addListener('zoom_changed', () => {
+        const z = typeof gmap.getZoom === 'function' ? gmap.getZoom() : null;
+        if (typeof z === 'number' && Number.isFinite(z)) {
+          view.zoom = clampZoom(z);
+          syncViewportData();
+          syncZoomButtons();
+        }
+      });
+      gmap.addListener('center_changed', () => {
+        const c = typeof gmap.getCenter === 'function' ? gmap.getCenter() : null;
+        if (c) {
+          const lat = typeof c.lat === 'function' ? c.lat() : c.lat;
+          const lng = typeof c.lng === 'function' ? c.lng() : c.lng;
+          if (validCoord(lat, lng)) {
+            view.centerLat = lat;
+            view.centerLng = lng;
+            syncViewportData();
+          }
+        }
+      });
+    }
+
+    renderAttribution();
+    renderNotice(lastFiltered);
+    renderMapViewport(lastFiltered);
+    syncInitialGoogleView(lastFiltered);
+  }
+
+  function fallbackToSlippyMap() {
+    clearGoogleMarkers();
+    if (googleUserMarker && typeof googleUserMarker.setMap === 'function') {
+      googleUserMarker.setMap(null);
+    }
+    googleUserMarker = null;
+    closeGoogleInfoWindow();
+    googleInfoWindow = null;
+    gmap = null;
+    googleMode = false;
+    googleFallback = true;
+    googleBoundsFitted = false;
+    $('googleMapCanvas').hidden = true;
+    $('mapTiles').hidden = false;
+    $('mapPins').hidden = false;
+    $('interactiveMap').classList.remove('is-google-map');
+    renderAttribution();
+    renderNotice(lastFiltered);
+    renderMapViewport(lastFiltered);
+  }
+
+  function loadGoogleMapsApi() {
+    if (!googleApiKey) return;
+    if (typeof window !== 'undefined') {
+      window.gm_authFailure = () => fallbackToSlippyMap();
+      if (window.google && window.google.maps && typeof window.google.maps.Map === 'function') {
+        initGoogleMap();
+        return;
+      }
+    }
+    const docLang = (document.documentElement && document.documentElement.lang) || '';
+    const script = document.createElement('script');
+    script.async = true;
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(googleApiKey)}&v=weekly&language=${docLang === 'ja' ? 'ja' : 'zh-TW'}&region=JP`;
+    let settled = false;
+    const onLoad = () => {
+      if (settled) return;
+      settled = true;
+      if (typeof window !== 'undefined' && window.google && window.google.maps && typeof window.google.maps.Map === 'function') {
+        initGoogleMap();
+      } else {
+        fallbackToSlippyMap();
+      }
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      fallbackToSlippyMap();
+    };
+    script.onload = onLoad;
+    script.onerror = onError;
+    if (typeof script.addEventListener === 'function') {
+      script.addEventListener('load', onLoad);
+      script.addEventListener('error', onError);
+    }
+    const target = document.head || document.body;
+    if (target && typeof target.appendChild === 'function') target.appendChild(script);
+    else if (target && typeof target.append === 'function') target.append(script);
+  }
+
+  function renderMapViewport(entries = lastFiltered) {
+    syncViewportData();
+    if (googleMode && gmap) {
+      renderGoogleMarkers(entries);
+      syncZoomButtons();
+      return;
+    }
+    renderTiles();
+    renderPins(entries);
+    syncZoomButtons();
   }
 
   function renderSelected(entries) {
@@ -591,17 +929,26 @@
     history.replaceState(null, '', url);
   }
 
-  function choose(id, {pan = true, focusCard = true, scrollList = false} = {}) {
+  function choose(id, {pan = true, focusCard = true, scrollList = false, openInfo = true} = {}) {
     state.selected = String(id);
     state.scrolled = !scrollList;
     updateUrlShop(state.selected);
+    if (googleMode) infoWindowOpenId = openInfo ? state.selected : null;
     if (pan) {
       const shop = state.shops.find(item => String(item.id) === state.selected);
       const coords = shop ? resolveCoords(shop) : null;
       if (coords) {
         view.centerLat = coords.lat;
         view.centerLng = coords.lng;
-        view.zoom = Math.max(view.zoom, 15);
+        if (googleMode && gmap) {
+          const curZoom = typeof gmap.getZoom === 'function' ? gmap.getZoom() : view.zoom;
+          const safeZoom = typeof curZoom === 'number' && Number.isFinite(curZoom) ? curZoom : view.zoom;
+          view.zoom = Math.max(safeZoom, 16);
+          if (typeof gmap.panTo === 'function') gmap.panTo({lat: coords.lat, lng: coords.lng});
+          if (safeZoom < 16 && typeof gmap.setZoom === 'function') gmap.setZoom(16);
+        } else {
+          view.zoom = Math.max(view.zoom, 15);
+        }
       }
     }
     const current = render();
@@ -647,6 +994,7 @@
     initializeView(entries);
     renderNotice(entries);
     renderMapViewport(entries);
+    syncInitialGoogleView(entries);
     renderSelected(entries);
     const current = renderList(entries);
 
@@ -660,9 +1008,18 @@
   }
 
   function zoomBy(delta) {
-    const next = clampZoom(view.zoom + delta);
-    if (next === view.zoom) return;
+    const baseZoom = (googleMode && gmap && typeof gmap.getZoom === 'function' && Number.isFinite(gmap.getZoom()))
+      ? gmap.getZoom()
+      : view.zoom;
+    const next = clampZoom(baseZoom + delta);
+    if (next === view.zoom && !googleMode) return;
     view.zoom = next;
+    if (googleMode && gmap) {
+      if (typeof gmap.setZoom === 'function') gmap.setZoom(next);
+      syncViewportData();
+      syncZoomButtons();
+      return;
+    }
     renderMapViewport();
   }
 
@@ -716,7 +1073,13 @@
           view.zoom = Math.max(view.zoom, 14);
           state.geoStatus = {kind: 'readyNoPins'};
         }
+        if (googleMode) infoWindowOpenId = nearest ? String(nearest.shop.id) : null;
         render();
+        if (googleMode && gmap) {
+          const target = nearest ? {lat: nearest.coords.lat, lng: nearest.coords.lng} : {lat, lng};
+          if (typeof gmap.panTo === 'function') gmap.panTo(target);
+          if (typeof gmap.setZoom === 'function') gmap.setZoom(view.zoom);
+        }
         if (nearest) $('selectedShop').focus();
       },
       error => {
@@ -736,12 +1099,17 @@
     $('zoomIn').addEventListener('click', () => zoomBy(1));
     $('zoomOut').addEventListener('click', () => zoomBy(-1));
     $('fitAllPins').addEventListener('click', () => {
+      if (googleMode && gmap) {
+        fitGoogleBounds(lastFiltered);
+        return;
+      }
       fitPins(lastFiltered);
       renderMapViewport();
     });
     $('nearMe').addEventListener('click', requestNearMe);
 
     mapEl.addEventListener('pointerdown', event => {
+      if (googleMode) return;
       if (event.button && event.button !== 0) return;
       if (event.target && typeof event.target.closest === 'function' && event.target.closest('.map-pin')) return;
       drag = {
@@ -757,7 +1125,7 @@
     });
 
     mapEl.addEventListener('pointermove', event => {
-      if (!drag || (drag.pointerId != null && event.pointerId !== drag.pointerId)) return;
+      if (googleMode || !drag || (drag.pointerId != null && event.pointerId !== drag.pointerId)) return;
       const dx = event.clientX - drag.startX;
       const dy = event.clientY - drag.startY;
       const next = worldToLatLng(drag.startCenter.x - dx, drag.startCenter.y - dy, view.zoom);
@@ -778,11 +1146,13 @@
     mapEl.addEventListener('pointercancel', endDrag);
 
     mapEl.addEventListener('wheel', event => {
+      if (googleMode) return;
       if (event && typeof event.preventDefault === 'function') event.preventDefault();
       zoomBy(event.deltaY < 0 ? 1 : -1);
     }, {passive: false});
 
     mapEl.addEventListener('keydown', event => {
+      if (googleMode) return;
       const prevent = () => { if (event && typeof event.preventDefault === 'function') event.preventDefault(); };
       if (event.key === '+' || event.key === '=') { prevent(); zoomBy(1); }
       else if (event.key === '-' || event.key === '_') { prevent(); zoomBy(-1); }
@@ -820,5 +1190,6 @@
   ['mapArea', 'mapCategory', 'mapVisitStatus'].forEach(id => $(id).addEventListener('change', render));
   document.addEventListener('languagechange', render);
   bindMapInteractions();
+  loadGoogleMapsApi();
   load();
 })();

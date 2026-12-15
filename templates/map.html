@@ -52,7 +52,7 @@
 <section class="map-stage" aria-label="Interactive Map">
 <div id="selectedShop" class="selected-shop" tabindex="-1" hidden aria-live="polite">
 </div>
-<div id="mapContainer" class="map-frame">
+<div id="mapContainer" class="map-frame" data-google-maps-api-key="__GOOGLE_MAPS_API_KEY__">
 <div class="map-controls" role="toolbar" aria-label="Map controls">
 <div class="map-zoom-group">
 <button type="button" id="zoomIn" class="map-control" aria-label="放大">
@@ -72,6 +72,8 @@
 </div>
 </div>
 <div id="interactiveMap" class="interactive-map" tabindex="0" role="region" aria-label="互動食事地圖">
+<div id="googleMapCanvas" class="google-map-canvas" hidden>
+</div>
 <div id="mapTiles" class="map-tiles" aria-hidden="true">
 </div>
 <div id="mapPins" class="map-pins">
