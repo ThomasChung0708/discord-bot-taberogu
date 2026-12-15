@@ -14,24 +14,98 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import json
+import math
 import os
 from pathlib import Path
 import re
 import uuid
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from openai import OpenAI
 
 from openai_util import create_chat_completion
+from url_utils import sanitize_url
 
 
 BASE_DIR = Path(__file__).resolve().parent
 TABELOG_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)?tabelog\.com/[^\s)>]+", re.I)
 GOOGLE_MAPS_RE = re.compile(
-    r"https?://(?:www\.)?(?:google\.[^\s)>]+/maps|maps\.app\.goo\.gl|goo\.gl/maps)/[^\s)>]+",
+    r"https?://(?:(?:www\.)?google\.[^\s)>/?#]+/maps[/?#][^\s)>]+|maps\.google\.[^\s)>/?#]+/[?][^\s)>]+|maps\.google\.[^\s)>/?#]+/maps[^\s)>]*|(?:maps\.app\.goo\.gl|goo\.gl/maps)/[^\s)>]+)",
     re.I,
+)
+SHORT_GOOGLE_MAPS_HOSTS = frozenset({"maps.app.goo.gl", "goo.gl", "g.co"})
+GOOGLE_MAPS_PIN_RE = re.compile(r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)")
+GOOGLE_MAPS_VIEWPORT_RE = re.compile(r"@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")
+COORD_PAIR_RE = re.compile(
+    r"^(?:loc:)?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*\(.*\))?$",
+    re.I,
+)
+JSONLD_SCRIPT_TYPE_RE = re.compile(r"^application/ld\+json\b", re.I)
+TABELOG_NON_RESTAURANT_PATHS = (
+    "/rstlst/",
+    "/help/",
+    "/sitemap/",
+    "/login/",
+    "/rvwr/",
+    "/support/",
+    "/terms/",
+)
+TABELOG_STATUS_SELECTORS = (
+    ".rstinfo-table__name",
+    ".rst-status",
+    ".rstinfo-table__notice",
+    ".rstinfo-notice",
+    ".rdheader-rstname",
+    ".rstinfo-badge",
+    ".rst-status-badge",
+    ".rstheader-notice",
+    ".rdheader-notice",
+    "h1",
+)
+TABELOG_NOTICE_RELOCATION_SELECTORS = (
+    ".rstinfo-table__notice",
+    ".rstinfo-notice",
+    ".rst-status",
+    ".rdheader-notice",
+    ".rstheader-notice",
+    ".rstinfo-badge",
+    ".rst-status-badge",
+    ".rst-relocated",
+)
+TABELOG_HEADER_RELOCATION_SELECTORS = (
+    ".rdheader-subinfo",
+    ".rdheader-rstname",
+    ".rstinfo-table__name",
+    "header",
+)
+TABELOG_RESTAURANT_PATH_RE = re.compile(r"/[A-Z]\d{4,}/[A-Z]\d{6,}/\d+/?")
+CLOSED_NOTICE_PHRASES = (
+    "閉店しました",
+    "閉店しています",
+    "閉店いたしました",
+    "閉店しております",
+    "閉店となりました",
+)
+RELOCATED_NOTICE_PHRASES = (
+    "移転しました",
+    "移転しています",
+    "移転いたしました",
+    "移転前",
+    "移転先",
+)
+TABELOG_RESTAURANT_JSONLD_TYPES = frozenset(
+    {
+        "restaurant",
+        "foodestablishment",
+        "cafeorcoffeeshop",
+        "barorpub",
+        "bakery",
+        "fastfoodrestaurant",
+        "icecreamshop",
+        "localbusiness",
+    }
 )
 TABELOG_HEADERS = {
     "User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1",
@@ -79,6 +153,9 @@ class ExtractionResult:
     price_updated_at: str | None = None
     business_hours_text: str | None = None
     business_hours_updated_at: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    tabelog_status: str = "open"
 
 
 @dataclass(frozen=True)
@@ -100,6 +177,15 @@ class BusinessHoursInfo:
 
     business_hours_text: str | None = None
     business_hours_updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class TabelogStatusResult:
+    """Tabelog 店家營業狀態檢查結果。"""
+
+    status: str
+    badge_text: str | None = None
+    relocated_url: str | None = None
 
 
 def find_tabelog_url(text: str) -> str | None:
@@ -191,6 +277,413 @@ def _parse_tabelog_business_hours_from_soup(soup: BeautifulSoup) -> BusinessHour
     )
 
 
+def _validate_coordinates(lat: object, lng: object) -> tuple[float, float] | None:
+    if isinstance(lat, bool) or isinstance(lng, bool):
+        return None
+    if not isinstance(lat, (int, float, str)) or not isinstance(lng, (int, float, str)):
+        return None
+    try:
+        lat_val = float(lat)
+        lng_val = float(lng)
+    except ValueError:
+        return None
+    if not (math.isfinite(lat_val) and math.isfinite(lng_val)):
+        return None
+    if not (-90.0 <= lat_val <= 90.0 and -180.0 <= lng_val <= 180.0):
+        return None
+    if lat_val == 0.0 and lng_val == 0.0:
+        return None
+    lat_r = round(lat_val, 6)
+    lng_r = round(lng_val, 6)
+    lat_r = 0.0 if lat_r == 0.0 else lat_r
+    lng_r = 0.0 if lng_r == 0.0 else lng_r
+    if lat_r == 0.0 and lng_r == 0.0:
+        return None
+    return (lat_r, lng_r)
+
+
+def _parse_coord_pair_text(value: str | None) -> tuple[float, float] | None:
+    if not value:
+        return None
+    match = COORD_PAIR_RE.match(value.strip())
+    if not match:
+        return None
+    return _validate_coordinates(match.group(1), match.group(2))
+
+
+def extract_coordinates_from_google_maps_url(url: str | None) -> tuple[float, float] | None:
+    if not url or not isinstance(url, str):
+        return None
+    raw_url = url.strip()
+    if not raw_url:
+        return None
+
+    unquoted_url = unquote(raw_url)
+    candidates = (raw_url, unquoted_url) if unquoted_url != raw_url else (raw_url,)
+
+    for text in candidates:
+        for match in GOOGLE_MAPS_PIN_RE.finditer(text):
+            coords = _validate_coordinates(match.group(1), match.group(2))
+            if coords is not None:
+                return coords
+
+    for text in candidates:
+        for match in GOOGLE_MAPS_VIEWPORT_RE.finditer(text):
+            coords = _validate_coordinates(match.group(1), match.group(2))
+            if coords is not None:
+                return coords
+
+    parsed = urlparse(raw_url)
+    query = parse_qs(parsed.query)
+    for key in ("q", "ll", "center", "destination", "query"):
+        for value in query.get(key, ()):
+            coords = _parse_coord_pair_text(value)
+            if coords is not None:
+                return coords
+    return None
+
+
+def _extract_geo_from_jsonld(node: object) -> tuple[float, float] | None:
+    if isinstance(node, list):
+        for item in node:
+            coords = _extract_geo_from_jsonld(item)
+            if coords is not None:
+                return coords
+        return None
+    if not isinstance(node, dict):
+        return None
+
+    geo = node.get("geo")
+    if geo is not None:
+        coords = _extract_geo_from_jsonld(geo)
+        if coords is not None:
+            return coords
+
+    if "latitude" in node and "longitude" in node:
+        coords = _validate_coordinates(node.get("latitude"), node.get("longitude"))
+        if coords is not None:
+            return coords
+
+    graph = node.get("@graph")
+    if isinstance(graph, list):
+        return _extract_geo_from_jsonld(graph)
+    return None
+
+
+def _extract_coordinates_from_map_url(url: str | None) -> tuple[float, float] | None:
+    if not url or not isinstance(url, str):
+        return None
+    raw_url = url.strip()
+    if not raw_url:
+        return None
+
+    parsed = urlparse(raw_url)
+    query = parse_qs(parsed.query)
+    for marker_val in query.get("markers", ()):
+        for segment in reversed(marker_val.split("|")):
+            coords = _parse_coord_pair_text(segment)
+            if coords is not None:
+                return coords
+
+    for key in ("center", "ll", "q", "destination"):
+        for value in query.get(key, ()):
+            coords = _parse_coord_pair_text(value)
+            if coords is not None:
+                return coords
+
+    return extract_coordinates_from_google_maps_url(raw_url)
+
+
+def _iter_jsonld_payloads(soup: BeautifulSoup) -> list[object]:
+    payloads: list[object] = []
+    for script in soup.find_all("script", attrs={"type": JSONLD_SCRIPT_TYPE_RE}):
+        raw_json = script.string or script.get_text()
+        if not raw_json or not raw_json.strip():
+            continue
+        try:
+            payloads.append(json.loads(raw_json))
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return payloads
+
+
+def _find_canonical_href(soup: BeautifulSoup) -> str | None:
+    canonical = soup.find(
+        "link",
+        rel=lambda value: bool(
+            value and "canonical" in (value if isinstance(value, list) else str(value).split())
+        ),
+    )
+    if canonical and canonical.get("href"):
+        return str(canonical["href"]).strip() or None
+    return None
+
+
+def _parse_tabelog_coordinates_from_soup(soup: BeautifulSoup) -> tuple[float, float] | None:
+    for payload in _iter_jsonld_payloads(soup):
+        coords = _extract_geo_from_jsonld(payload)
+        if coords is not None:
+            return coords
+
+    for lat_key, lng_key in (
+        ("place:location:latitude", "place:location:longitude"),
+        ("og:latitude", "og:longitude"),
+    ):
+        lat_meta = soup.find("meta", attrs={"property": lat_key}) or soup.find("meta", attrs={"name": lat_key})
+        lng_meta = soup.find("meta", attrs={"property": lng_key}) or soup.find("meta", attrs={"name": lng_key})
+        if lat_meta and lng_meta:
+            coords = _validate_coordinates(lat_meta.get("content"), lng_meta.get("content"))
+            if coords is not None:
+                return coords
+
+    for lat_attr, lng_attr in (("data-lat", "data-lng"), ("data-latitude", "data-longitude")):
+        for tag in soup.find_all(attrs={lat_attr: True, lng_attr: True}):
+            coords = _validate_coordinates(tag.get(lat_attr), tag.get(lng_attr))
+            if coords is not None:
+                return coords
+
+    for img in soup.find_all("img"):
+        for attr in ("src", "data-original", "data-src"):
+            value = img.get(attr)
+            if isinstance(value, str):
+                coords = _extract_coordinates_from_map_url(value)
+                if coords is not None:
+                    return coords
+
+    for iframe in soup.find_all("iframe", src=True):
+        coords = _extract_coordinates_from_map_url(str(iframe["src"]))
+        if coords is not None:
+            return coords
+
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"])
+        lowered = href.lower()
+        if any(token in lowered for token in ("staticmap", "google.", "maps.", "center=", "markers=", "!3d", "@")):
+            coords = _extract_coordinates_from_map_url(href)
+            if coords is not None:
+                return coords
+
+    return None
+
+
+def _is_tabelog_url(url: str | None) -> bool:
+    safe = sanitize_url(url)
+    if not safe:
+        return False
+    hostname = (urlparse(safe).hostname or "").lower()
+    return hostname == "tabelog.com" or hostname.endswith(".tabelog.com")
+
+
+def _normalize_tabelog_identity_path(url: str | None) -> str | None:
+    if not _is_tabelog_url(url):
+        return None
+    assert url is not None
+    path = urlparse(url.strip()).path.rstrip("/")
+    return path or None
+
+
+def _is_candidate_relocation_url(
+    candidate: str,
+    self_paths: set[str],
+    *,
+    require_restaurant_path: bool = False,
+) -> str | None:
+    joined = urljoin("https://tabelog.com/", candidate.strip())
+    safe = sanitize_url(joined)
+    if not safe or not _is_tabelog_url(safe):
+        return None
+    parsed = urlparse(safe)
+    path_lower = parsed.path.lower()
+    if not parsed.path or parsed.path == "/":
+        return None
+    if any(skip in path_lower for skip in TABELOG_NON_RESTAURANT_PATHS):
+        return None
+    if require_restaurant_path and not TABELOG_RESTAURANT_PATH_RE.search(parsed.path):
+        return None
+    normalized_path = parsed.path.rstrip("/")
+    for self_path in self_paths:
+        if normalized_path == self_path or normalized_path.startswith(f"{self_path}/"):
+            return None
+    return safe
+
+
+def _pick_relocation_link(anchors: list, self_paths: set[str], *, require_restaurant_path: bool = False) -> str | None:
+    fallback: str | None = None
+    for anchor in anchors:
+        href = str(anchor["href"])
+        exact = _is_candidate_relocation_url(href, self_paths, require_restaurant_path=True)
+        if exact:
+            return exact
+        if not require_restaurant_path and fallback is None:
+            fallback = _is_candidate_relocation_url(href, self_paths, require_restaurant_path=False)
+    return fallback
+
+
+def _find_relocated_tabelog_url(soup: BeautifulSoup, source_url: str | None = None) -> str | None:
+    self_paths: set[str] = set()
+    og_url = soup.find("meta", property="og:url")
+    og_url_href = str(og_url["content"]) if og_url and og_url.get("content") else None
+    for url in (source_url, _find_canonical_href(soup), og_url_href):
+        path = _normalize_tabelog_identity_path(url)
+        if path:
+            self_paths.add(path)
+
+    notice_anchors = []
+    for selector in TABELOG_NOTICE_RELOCATION_SELECTORS:
+        for container in soup.select(selector):
+            notice_anchors.extend(container.find_all("a", href=True))
+    found = _pick_relocation_link(notice_anchors, self_paths)
+    if found:
+        return found
+
+    relocation_text_anchors = []
+    for anchor in soup.find_all("a", href=True):
+        anchor_text = anchor.get_text(" ", strip=True)
+        parent_text = anchor.parent.get_text(" ", strip=True) if anchor.parent else ""
+        if "移転" in anchor_text or "移転" in parent_text or "新店舗" in anchor_text or "新店舗" in parent_text:
+            relocation_text_anchors.append(anchor)
+    found = _pick_relocation_link(relocation_text_anchors, self_paths)
+    if found:
+        return found
+
+    header_anchors = []
+    for selector in TABELOG_HEADER_RELOCATION_SELECTORS:
+        for container in soup.select(selector):
+            header_anchors.extend(container.find_all("a", href=True))
+    return _pick_relocation_link(header_anchors, self_paths, require_restaurant_path=True)
+
+
+def _has_restaurant_jsonld(soup: BeautifulSoup) -> bool:
+    def check_node(node: object) -> bool:
+        if isinstance(node, list):
+            return any(check_node(item) for item in node)
+        if not isinstance(node, dict):
+            return False
+        node_type = node.get("@type")
+        types = node_type if isinstance(node_type, list) else [node_type]
+        for item in types:
+            if isinstance(item, str) and item.lower() in TABELOG_RESTAURANT_JSONLD_TYPES:
+                return True
+        graph = node.get("@graph")
+        return isinstance(graph, list) and check_node(graph)
+
+    return any(check_node(payload) for payload in _iter_jsonld_payloads(soup))
+
+
+def _parse_tabelog_status_from_soup(
+    soup: BeautifulSoup,
+    *,
+    source_url: str | None = None,
+) -> TabelogStatusResult:
+    title_text = soup.title.get_text(" ", strip=True) if soup.title else ""
+    og_title_tag = soup.find("meta", property="og:title")
+    og_title_text = str(og_title_tag["content"]).strip() if og_title_tag and og_title_tag.get("content") else ""
+
+    status_texts: list[str] = []
+    badge_only_texts: list[str] = []
+    strict_status_badge_texts: list[str] = []
+    for text in (title_text, og_title_text):
+        if text:
+            status_texts.append(text)
+
+    for selector in TABELOG_STATUS_SELECTORS:
+        for element in soup.select(selector):
+            text = element.get_text(" ", strip=True)
+            if text:
+                status_texts.append(text)
+                if selector in {".rst-status", ".rstinfo-badge", ".rst-status-badge"}:
+                    strict_status_badge_texts.append(text)
+                    badge_only_texts.append(text)
+                elif selector in {".rstinfo-table__notice", ".rstinfo-notice", ".rstheader-notice", ".rdheader-notice"}:
+                    badge_only_texts.append(text)
+
+    combined_status = "\n".join(status_texts)
+
+    is_relocated = "【移転】" in combined_status or any(
+        text == "移転"
+        or (
+            "移転オープン" not in text
+            and any(phrase in text for phrase in RELOCATED_NOTICE_PHRASES)
+        )
+        for text in badge_only_texts
+    )
+    if is_relocated:
+        relocated_url = _find_relocated_tabelog_url(soup, source_url=source_url)
+        return TabelogStatusResult(status="relocated", badge_text="移転", relocated_url=relocated_url)
+
+    is_closed = (
+        "【閉店】" in combined_status
+        or any("閉店" in text for text in strict_status_badge_texts)
+        or any(
+            text in {"閉店", "閉店済", "閉店済み"}
+            or any(phrase in text for phrase in CLOSED_NOTICE_PHRASES)
+            for text in badge_only_texts
+        )
+    )
+    if is_closed:
+        return TabelogStatusResult(status="closed", badge_text="閉店")
+
+    if "【掲載保留】" in combined_status or "掲載保留" in combined_status:
+        return TabelogStatusResult(status="paused", badge_text="掲載保留")
+
+    has_rstinfo_markup = bool(soup.select(".rstinfo-table, .rstinfo-table__name, .rdheader-rstname, .rstinfo-table__notice"))
+    og_site_tag = soup.find("meta", property="og:site_name")
+    og_site_text = str(og_site_tag["content"]).strip() if og_site_tag and og_site_tag.get("content") else ""
+    canonical_href = _find_canonical_href(soup) or ""
+    has_tabelog_identity = (
+        "食べログ" in title_text
+        or "tabelog" in title_text.lower()
+        or "食べログ" in og_title_text
+        or "tabelog" in og_title_text.lower()
+        or "食べログ" in og_site_text
+        or "tabelog" in og_site_text.lower()
+        or _is_tabelog_url(canonical_href)
+    )
+    has_og_restaurant_title = bool(og_title_text and re.search(r"[（(][^）)/]+/[^）)]+[）)]", og_title_text))
+
+    if has_rstinfo_markup or has_tabelog_identity or has_og_restaurant_title or _has_restaurant_jsonld(soup):
+        return TabelogStatusResult(status="open")
+
+    return TabelogStatusResult(status="unknown")
+
+
+def check_tabelog_status(url: str | None, timeout: int = 8) -> TabelogStatusResult:
+    """檢查食べログ店家頁目前是否營業中、閉店、移転或掲載保留。"""
+
+    if not _is_tabelog_url(url):
+        return TabelogStatusResult(status="unknown")
+    assert url is not None
+    safe_url = url.strip()
+    try:
+        resp = requests.get(
+            safe_url,
+            headers=TABELOG_HEADERS,
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        return TabelogStatusResult(status="unknown", badge_text=type(exc).__name__)
+
+    status_code = getattr(resp, "status_code", None)
+    if status_code == 404:
+        return TabelogStatusResult(status="closed", badge_text="HTTP 404")
+    if status_code != 200:
+        badge = f"HTTP {status_code}" if status_code is not None else "HTTP error"
+        return TabelogStatusResult(status="unknown", badge_text=badge)
+
+    html = getattr(resp, "text", "") or ""
+    if not html.strip():
+        return TabelogStatusResult(status="unknown")
+    soup = BeautifulSoup(html, "html.parser")
+    return _parse_tabelog_status_from_soup(soup, source_url=safe_url)
+
+
+def fetch_tabelog_coordinates(url: str | None) -> tuple[float, float] | None:
+    """從食べログ店家頁抓經緯度座標。"""
+
+    soup = _fetch_tabelog_soup(url, timeout=6)
+    return _parse_tabelog_coordinates_from_soup(soup) if soup is not None else None
+
+
 def fetch_tabelog_title(url: str | None) -> str | None:
     """讀取食べログ頁面標題。
 
@@ -259,6 +752,7 @@ _ORIG_FETCH_TABELOG_TITLE = fetch_tabelog_title
 _ORIG_FETCH_TABELOG_IMAGE_URL = fetch_tabelog_image_url
 _ORIG_FETCH_TABELOG_PRICE_INFO = fetch_tabelog_price_info
 _ORIG_FETCH_TABELOG_BUSINESS_HOURS = fetch_tabelog_business_hours
+_ORIG_FETCH_TABELOG_COORDINATES = fetch_tabelog_coordinates
 
 
 def find_business_hours_in_tables(soup: BeautifulSoup) -> str | None:
@@ -377,22 +871,17 @@ def resolve_google_maps_url(url: str | None) -> str | None:
         return url
 
 
-def place_name_from_google_maps_url(url: str | None) -> str | None:
-    """從 Google Maps URL 解析可能的店名。
+def _is_short_google_maps_url(url: str | None) -> bool:
+    if not url:
+        return False
+    hostname = (urlparse(url.strip()).hostname or "").lower()
+    return hostname in SHORT_GOOGLE_MAPS_HOSTS
 
-    支援常見格式：
-    - /maps/place/店名/...
-    - /maps/search/?api=1&query=店名
-    - ?q=店名
-    """
 
+def _parse_place_name_from_google_maps_url(url: str | None) -> str | None:
     if not url:
         return None
-    resolved_url = resolve_google_maps_url(url)
-    if not resolved_url:
-        return None
-
-    parsed = urlparse(resolved_url)
+    parsed = urlparse(url)
     query = parse_qs(parsed.query)
     for key in ("query", "q"):
         values = query.get(key)
@@ -404,6 +893,24 @@ def place_name_from_google_maps_url(url: str | None) -> str | None:
         place_part = parsed.path.split(marker, 1)[1].split("/", 1)[0]
         return cleanup_place_name(unquote(place_part.replace("+", " ")))
     return None
+
+
+def place_name_from_google_maps_url(url: str | None) -> str | None:
+    """從 Google Maps URL 解析可能的店名。
+
+    支援常見格式：
+    - /maps/place/店名/...
+    - /maps/search/?api=1&query=店名
+    - ?q=店名
+    """
+
+    if not url:
+        return None
+    resolved_url = resolve_google_maps_url(url) if _is_short_google_maps_url(url) else url
+    return _parse_place_name_from_google_maps_url(resolved_url)
+
+
+_ORIG_PLACE_NAME_FROM_GOOGLE_MAPS_URL = place_name_from_google_maps_url
 
 
 def cleanup_place_name(value: str) -> str | None:
@@ -589,7 +1096,17 @@ def extract_restaurant(
     combined = "\n".join(all_text)
     tabelog_url = find_tabelog_url(combined)
     google_maps_url = find_google_maps_url(combined)
-    google_maps_place_name = place_name_from_google_maps_url(google_maps_url)
+    resolved_google_maps_url = google_maps_url
+    if place_name_from_google_maps_url is _ORIG_PLACE_NAME_FROM_GOOGLE_MAPS_URL:
+        if google_maps_url and _is_short_google_maps_url(google_maps_url):
+            resolved_google_maps_url = resolve_google_maps_url(google_maps_url)
+        google_maps_place_name = (
+            _parse_place_name_from_google_maps_url(resolved_google_maps_url)
+            if resolved_google_maps_url
+            else None
+        )
+    else:
+        google_maps_place_name = place_name_from_google_maps_url(google_maps_url)
     fetched_soups: dict[str, BeautifulSoup | None] = {}
 
     def get_tabelog_soup(url: str | None) -> BeautifulSoup | None:
@@ -672,6 +1189,22 @@ def extract_restaurant(
     else:
         image_url = fetch_tabelog_image_url(tabelog_url)
 
+    coords = extract_coordinates_from_google_maps_url(resolved_google_maps_url)
+    if coords is None:
+        if fetch_tabelog_coordinates is _ORIG_FETCH_TABELOG_COORDINATES:
+            soup = fetched_soups.get(tabelog_url) if tabelog_url else None
+            coords = _parse_tabelog_coordinates_from_soup(soup) if soup is not None else None
+        else:
+            coords = fetch_tabelog_coordinates(tabelog_url)
+    latitude, longitude = coords if coords is not None else (None, None)
+
+    tabelog_soup = fetched_soups.get(tabelog_url) if tabelog_url else None
+    if tabelog_soup is not None:
+        parsed_status = _parse_tabelog_status_from_soup(tabelog_soup, source_url=tabelog_url).status
+        tabelog_status = parsed_status if parsed_status in {"closed", "relocated", "paused"} else "open"
+    else:
+        tabelog_status = "open"
+
     return ExtractionResult(
         name=name,
         category=category,
@@ -691,6 +1224,9 @@ def extract_restaurant(
         price_updated_at=price_info.price_updated_at,
         business_hours_text=hours_info.business_hours_text,
         business_hours_updated_at=hours_info.business_hours_updated_at,
+        latitude=latitude,
+        longitude=longitude,
+        tabelog_status=tabelog_status,
     )
 
 
