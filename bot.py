@@ -391,6 +391,150 @@ class AreaSelectView(discord.ui.View):
         self.add_item(AreaSelect(keyword, restaurants))
 
 
+DISCORD_SELECT_PAGE_SIZE = 25
+DISCORD_MESSAGE_SAFE_LIMIT = 1900
+
+
+def filter_restaurants_by_keyword(restaurants: list[Restaurant], keyword: str) -> list[Restaurant]:
+    """Filter restaurants by ID, name, category, area, keywords, or tags."""
+    query = keyword.strip()
+    if not query:
+        return list(restaurants)
+    tokens = [
+        normalize_search_text(part)
+        for part in re.split(r"\s+", query)
+        if normalize_search_text(part)
+    ]
+    if not tokens:
+        return list(restaurants)
+    matches: list[Restaurant] = []
+    for restaurant in restaurants:
+        haystack = normalize_search_text(
+            " ".join(
+                [
+                    str(restaurant.id),
+                    restaurant.name,
+                    restaurant.category,
+                    restaurant.area or "",
+                    *restaurant.keywords,
+                    *restaurant.tags,
+                ]
+            )
+        )
+        if all(token in haystack for token in tokens):
+            matches.append(restaurant)
+    return matches
+
+
+def format_restaurant_list_line(restaurant: Restaurant, *, max_len: int = 200) -> str:
+    line = f"ID {restaurant.id}: {restaurant.name}（{restaurant.category} {restaurant.area or ''}）".strip()
+    if len(line) > max_len:
+        return line[: max_len - 3].rstrip() + "..."
+    return line
+
+
+def paginate_restaurant_list(
+    restaurants: list[Restaurant],
+    *,
+    page_size: int = DISCORD_SELECT_PAGE_SIZE,
+    max_chars: int = DISCORD_MESSAGE_SAFE_LIMIT,
+) -> list[str]:
+    """Split saved restaurants into Discord-safe message pages under 2000 chars."""
+    if not restaurants:
+        return []
+    safe_limit = min(max_chars, 2000)
+    header_reserve = 64
+    body_limit = max(40, safe_limit - header_reserve)
+    max_line_len = min(200, body_limit)
+    raw_pages: list[list[str]] = []
+    current_lines: list[str] = []
+    current_len = 0
+
+    for restaurant in restaurants:
+        line = format_restaurant_list_line(restaurant, max_len=max_line_len)
+        added_len = len(line) + (1 if current_lines else 0)
+        if current_lines and (len(current_lines) >= page_size or current_len + added_len > body_limit):
+            raw_pages.append(current_lines)
+            current_lines = [line]
+            current_len = len(line)
+        else:
+            current_lines.append(line)
+            current_len += added_len
+
+    if current_lines:
+        raw_pages.append(current_lines)
+
+    total_pages = len(raw_pages)
+    if total_pages == 1:
+        return ["目前已儲存的餐廳：\n" + "\n".join(raw_pages[0])]
+
+    return [
+        f"目前已儲存的餐廳（第 {index + 1}/{total_pages} 頁，共 {len(restaurants)} 間）：\n"
+        + "\n".join(page_lines)
+        for index, page_lines in enumerate(raw_pages)
+    ]
+
+
+class RestaurantListView(discord.ui.View):
+    """/list_restaurants 分頁容器，支援瀏覽超過 25 筆餐廳且每頁不超過 2000 字。"""
+
+    def __init__(self, pages: list[str]) -> None:
+        super().__init__(timeout=180)
+        self.pages = pages
+        self.index = 0
+        self.update_buttons()
+
+    def current_content(self) -> str:
+        return self.pages[self.index]
+
+    def update_buttons(self) -> None:
+        self.previous_page.disabled = self.index <= 0
+        self.next_page.disabled = self.index >= len(self.pages) - 1
+
+    @discord.ui.button(label="上一頁", style=discord.ButtonStyle.secondary)
+    async def previous_page(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        self.index = max(0, self.index - 1)
+        self.update_buttons()
+        await interaction.response.edit_message(content=self.current_content(), view=self)
+
+    @discord.ui.button(label="下一頁", style=discord.ButtonStyle.primary)
+    async def next_page(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        self.index = min(len(self.pages) - 1, self.index + 1)
+        self.update_buttons()
+        await interaction.response.edit_message(content=self.current_content(), view=self)
+
+
+class CommentRestaurantSearchModal(discord.ui.Modal, title="篩選要追加評論的餐廳"):
+    """Modal for narrowing CommentRestaurantSelectView by keyword or ID."""
+
+    def __init__(self, view: CommentRestaurantSelectView) -> None:
+        super().__init__(timeout=180)
+        self.view = view
+        self.keyword = discord.ui.TextInput(
+            label="關鍵字（店名、地區、分類或 ID，留空顯示全部）",
+            placeholder="例如：拉麵、新宿、26",
+            default=view.query,
+            required=False,
+            max_length=100,
+        )
+        self.add_item(self.keyword)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.view.apply_filter(self.keyword.value)
+        await interaction.response.edit_message(
+            content=self.view.prompt_content(),
+            view=self.view,
+        )
+
+
 class CommentRestaurantSelect(discord.ui.Select):
     """把單則 Discord 評論追加到某間餐廳的選單。
 
@@ -404,23 +548,27 @@ class CommentRestaurantSelect(discord.ui.Select):
         comment: str,
         created_by: str,
         source_message_id: int | None = None,
+        *,
+        placeholder: str = "選擇要追加評論的餐廳",
+        row: int | None = None,
     ) -> None:
         self.comment = comment
         self.created_by = created_by
         self.source_message_id = source_message_id
         options = [
             discord.SelectOption(
-                label=r.name[:100],
+                label=(r.name or f"ID {r.id}")[:100],
                 description=f"ID {r.id} / {r.category} {r.area or ''}".strip()[:100],
                 value=str(r.id),
             )
-            for r in restaurants[:25]
+            for r in restaurants[:DISCORD_SELECT_PAGE_SIZE]
         ]
         super().__init__(
-            placeholder="選擇要追加評論的餐廳",
+            placeholder=placeholder[:150],
             min_values=1,
             max_values=1,
             options=options,
+            row=row,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
@@ -442,7 +590,7 @@ class CommentRestaurantSelect(discord.ui.Select):
 
 
 class CommentRestaurantSelectView(discord.ui.View):
-    """評論追加選單的 View 容器。"""
+    """評論追加選單的 View 容器，超過 25 筆時支援分頁與關鍵字篩選。"""
 
     def __init__(
         self,
@@ -452,7 +600,134 @@ class CommentRestaurantSelectView(discord.ui.View):
         source_message_id: int | None = None,
     ) -> None:
         super().__init__(timeout=180)
-        self.add_item(CommentRestaurantSelect(restaurants, comment, created_by, source_message_id))
+        self.all_restaurants = list(restaurants)
+        self.filtered_restaurants = list(restaurants)
+        self.comment = comment
+        self.created_by = created_by
+        self.source_message_id = source_message_id
+        self.page = 0
+        self.query = ""
+        self.select: CommentRestaurantSelect | None = None
+        self.previous_button: discord.ui.Button | None = None
+        self.next_button: discord.ui.Button | None = None
+        self.search_button: discord.ui.Button | None = None
+        self.clear_button: discord.ui.Button | None = None
+        self._rebuild_items()
+
+    @property
+    def total_pages(self) -> int:
+        return max(
+            1,
+            (len(self.filtered_restaurants) + DISCORD_SELECT_PAGE_SIZE - 1) // DISCORD_SELECT_PAGE_SIZE,
+        )
+
+    def current_page_restaurants(self) -> list[Restaurant]:
+        start = self.page * DISCORD_SELECT_PAGE_SIZE
+        return self.filtered_restaurants[start : start + DISCORD_SELECT_PAGE_SIZE]
+
+    def apply_filter(self, keyword: str) -> None:
+        self.query = keyword.strip()
+        self.filtered_restaurants = filter_restaurants_by_keyword(self.all_restaurants, self.query)
+        self.page = 0
+        self._rebuild_items()
+
+    def prompt_content(self) -> str:
+        if not self.filtered_restaurants:
+            return (
+                f"找不到符合「{self.query}」的餐廳（共 {len(self.all_restaurants)} 間）。"
+                "請重新篩選或清除篩選。"
+            )
+        if len(self.all_restaurants) <= DISCORD_SELECT_PAGE_SIZE and not self.query:
+            return "要把這則評論追加到哪間餐廳？"
+        page_items = self.current_page_restaurants()
+        start = self.page * DISCORD_SELECT_PAGE_SIZE + 1
+        end = start + len(page_items) - 1
+        filter_part = f"篩選「{self.query}」｜" if self.query else ""
+        return (
+            f"要把這則評論追加到哪間餐廳？"
+            f"（{filter_part}第 {self.page + 1}/{self.total_pages} 頁，顯示第 {start}–{end} / 共 {len(self.filtered_restaurants)} 間）"
+        )
+
+    def _rebuild_items(self) -> None:
+        self.clear_items()
+        page_items = self.current_page_restaurants()
+        if page_items:
+            placeholder = (
+                f"選擇要追加評論的餐廳（第 {self.page + 1}/{self.total_pages} 頁）"
+                if self.total_pages > 1
+                else "選擇要追加評論的餐廳"
+            )
+            self.select = CommentRestaurantSelect(
+                page_items,
+                self.comment,
+                self.created_by,
+                self.source_message_id,
+                placeholder=placeholder,
+                row=0,
+            )
+            self.add_item(self.select)
+        else:
+            self.select = None
+
+        self.previous_button = None
+        self.next_button = None
+        self.search_button = None
+        self.clear_button = None
+
+        if len(self.all_restaurants) > DISCORD_SELECT_PAGE_SIZE or self.query:
+            prev_btn = discord.ui.Button(
+                label="上一頁",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page <= 0 or not page_items,
+                row=1,
+            )
+            prev_btn.callback = self._on_previous_page
+            next_btn = discord.ui.Button(
+                label="下一頁",
+                style=discord.ButtonStyle.primary,
+                disabled=self.page >= self.total_pages - 1 or not page_items,
+                row=1,
+            )
+            next_btn.callback = self._on_next_page
+            search_btn = discord.ui.Button(
+                label="搜尋篩選",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            search_btn.callback = self._on_search
+            self.previous_button = prev_btn
+            self.next_button = next_btn
+            self.search_button = search_btn
+            self.add_item(prev_btn)
+            self.add_item(next_btn)
+            self.add_item(search_btn)
+
+            if self.query:
+                clear_btn = discord.ui.Button(
+                    label="清除篩選",
+                    style=discord.ButtonStyle.secondary,
+                    row=1,
+                )
+                clear_btn.callback = self._on_clear_filter
+                self.clear_button = clear_btn
+                self.add_item(clear_btn)
+
+    async def _on_previous_page(self, interaction: discord.Interaction) -> None:
+        self.page = max(0, self.page - 1)
+        self._rebuild_items()
+        await interaction.response.edit_message(content=self.prompt_content(), view=self)
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        self.page = min(self.total_pages - 1, self.page + 1)
+        self._rebuild_items()
+        await interaction.response.edit_message(content=self.prompt_content(), view=self)
+
+    async def _on_search(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(CommentRestaurantSearchModal(self))
+
+    async def _on_clear_filter(self, interaction: discord.Interaction) -> None:
+        self.apply_filter("")
+        await interaction.response.edit_message(content=self.prompt_content(), view=self)
 
 
 class RestaurantBot(discord.Client):
@@ -790,14 +1065,15 @@ async def save_comment_from_message(
         )
         return
 
+    view = CommentRestaurantSelectView(
+        restaurants,
+        comment,
+        interaction.user.display_name,
+        message.id,
+    )
     await interaction.response.send_message(
-        "要把這則評論追加到哪間餐廳？",
-        view=CommentRestaurantSelectView(
-            restaurants,
-            comment,
-            interaction.user.display_name,
-            message.id,
-        ),
+        view.prompt_content(),
+        view=view,
         ephemeral=True,
     )
 
@@ -834,7 +1110,12 @@ async def save_extracted_restaurant(
         return
 
     try:
-        result = extract_restaurant(client=openai_client, model=OPENAI_MODEL, messages=snippets)
+        result = await asyncio.to_thread(
+            extract_restaurant,
+            client=openai_client,
+            model=OPENAI_MODEL,
+            messages=snippets,
+        )
     except TimeoutError:
         await interaction.followup.send(
             "處理逾時了。食べログ或 AI 回應太慢，請稍後再試一次。",
@@ -1007,11 +1288,18 @@ async def send_recommendation_interaction(interaction: discord.Interaction, requ
     if getattr(interaction, "user", None) is not None and interaction.channel_id is not None:
         context = load_recommendation_context(interaction.user.id, interaction.channel_id)
     previous_exchange = previous_recommendation_exchange(context)
-    intent = infer_recommendation_intent(
-        request, memory_context=memory_context, previous_exchange=previous_exchange,
+    intent = await asyncio.to_thread(
+        infer_recommendation_intent,
+        request,
+        memory_context=memory_context,
+        previous_exchange=previous_exchange,
     )
-    content = build_recommendation_response(
-        request, memory_context=memory_context, intent=intent, previous_exchange=previous_exchange,
+    content = await asyncio.to_thread(
+        build_recommendation_response,
+        request,
+        memory_context=memory_context,
+        intent=intent,
+        previous_exchange=previous_exchange,
     )
     sent = await interaction.followup.send(
         content, ephemeral=False, allowed_mentions=discord.AllowedMentions.none(), wait=True,
@@ -1241,19 +1529,29 @@ async def send_recommendations(
         followup = request
         local = sanitize_recommendation_intent(rule_based_recommendation_intent(followup))
         request, carried = merge_followup_request(context, followup, local)
-        inferred = infer_recommendation_intent(
-            request, memory_context=memory_context, previous_exchange=previous_exchange,
+        inferred = await asyncio.to_thread(
+            infer_recommendation_intent,
+            request,
+            memory_context=memory_context,
+            previous_exchange=previous_exchange,
         )
         intent = merge_recommendation_intents(inferred, carried)
         # Inference sees the full merged request, but cannot silently change its constraints.
         for key in ("area_terms", "food_terms", "exclude_terms", "budget", "response_japanese"):
             intent[key] = carried[key]
     else:
-        intent = infer_recommendation_intent(
-            request, memory_context=memory_context, previous_exchange=previous_exchange,
+        intent = await asyncio.to_thread(
+            infer_recommendation_intent,
+            request,
+            memory_context=memory_context,
+            previous_exchange=previous_exchange,
         )
-    response = build_recommendation_response(
-        request, memory_context=memory_context, intent=intent, previous_exchange=previous_exchange,
+    response = await asyncio.to_thread(
+        build_recommendation_response,
+        request,
+        memory_context=memory_context,
+        intent=intent,
+        previous_exchange=previous_exchange,
     )
     await status.edit(content=response, allowed_mentions=discord.AllowedMentions.none())
     if getattr(target, "author", None) is not None and getattr(target, "channel", None) is not None:
@@ -2464,12 +2762,15 @@ async def list_restaurants(interaction: discord.Interaction) -> None:
         )
         return
 
-    lines = [
-        f"ID {r.id}: {r.name}（{r.category} {r.area or ''}）".strip()
-        for r in restaurants[:25]
-    ]
+    pages = paginate_restaurant_list(restaurants)
+    if len(pages) == 1:
+        await interaction.response.send_message(pages[0], ephemeral=True)
+        return
+
+    view = RestaurantListView(pages)
     await interaction.response.send_message(
-        "目前已儲存的餐廳：\n" + "\n".join(lines),
+        view.current_content(),
+        view=view,
         ephemeral=True,
     )
 
@@ -2738,15 +3039,17 @@ async def backup_db(interaction: discord.Interaction) -> None:
         await interaction.followup.send("找不到資料庫檔案，還沒有可備份的資料。", ephemeral=True)
         return
 
-    backup_path = create_database_backup()
+    backup_path = await asyncio.to_thread(create_database_backup)
     filename = f"restaurants_backup_{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d_%H%M%S')}.sqlite3"
+    backup_file = discord.File(str(backup_path), filename=filename)
     try:
         await interaction.followup.send(
             "這是目前餐廳資料庫備份檔。",
-            file=discord.File(str(backup_path), filename=filename),
+            file=backup_file,
             ephemeral=True,
         )
     finally:
+        backup_file.close()
         backup_path.unlink(missing_ok=True)
 
 
@@ -2756,7 +3059,7 @@ async def enrich_prices(interaction: discord.Interaction, limit: int = 5) -> Non
     """從已保存的食べログ URL 補抓價格資訊。"""
 
     await interaction.response.defer(thinking=True, ephemeral=True)
-    result = enrich_prices_data(limit)
+    result = await asyncio.to_thread(enrich_prices_data, limit)
     await interaction.followup.send(result, ephemeral=True)
 
 
@@ -2768,7 +3071,7 @@ async def enrich_prices_from_message(message: discord.Message, keyword: str) -> 
 
     limit = parse_first_int(keyword) or 5
     status_message = await message.reply("正在補抓食べログ價格...", mention_author=False)
-    result = enrich_prices_data(limit)
+    result = await asyncio.to_thread(enrich_prices_data, limit)
     await status_message.edit(content=result[:1900])
 
 
@@ -2820,7 +3123,7 @@ async def sync_google_sheet_from_message(message: discord.Message) -> None:
     """@bot 更新地圖：從一般訊息觸發 Google Sheet 同步。"""
 
     status_message = await message.reply("正在同步 Google Sheet...", mention_author=False)
-    result = sync_google_sheet_data()
+    result = await asyncio.to_thread(sync_google_sheet_data)
     await status_message.edit(content=result)
 
 
@@ -2889,7 +3192,7 @@ async def send_public_web_url(message: discord.Message) -> None:
 async def sync_google_sheet_to_discord(interaction: discord.Interaction) -> None:
     """slash command 的同步回覆包裝。"""
 
-    result = sync_google_sheet_data()
+    result = await asyncio.to_thread(sync_google_sheet_data)
     await interaction.followup.send(result, ephemeral=False)
 
 
