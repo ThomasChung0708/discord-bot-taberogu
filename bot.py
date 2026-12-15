@@ -35,13 +35,31 @@ from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
 from openai import OpenAI
 
-from db import ChatMemoryMessage, Restaurant, RestaurantDB, normalize_area, normalize_search_text
+from db import (
+    _UNSET as DB_UNSET,
+    ChatMemoryMessage,
+    Restaurant,
+    RestaurantDB,
+    normalize_area,
+    normalize_search_text,
+    normalize_visit_status,
+)
 from extractor import (
     MessageSnippet,
+    check_tabelog_status,
+    extract_coordinates_from_google_maps_url,
     extract_restaurant,
+    fetch_tabelog_coordinates,
     fetch_tabelog_price_info,
     find_google_maps_url,
     find_tabelog_url,
+)
+from hours_parser import (
+    TOKYO_TZ,
+    deserialize_business_hours,
+    is_open_at,
+    is_open_on_sunday,
+    serialize_business_hours,
 )
 from openai_util import create_chat_completion, get_openai_model
 from sheets_sync import sync_restaurants_to_sheet
@@ -176,10 +194,17 @@ def is_short_followup_answer(text: str) -> bool:
     local = sanitize_recommendation_intent(rule_based_recommendation_intent(text))
     groups = [list_from_intent(local, key) for key in
               ("area_terms", "food_terms", "scene_terms", "exclude_terms")]
+    filter_count = (
+        sum(bool(group) for group in groups)
+        + (local.get("budget") is not None)
+        + bool(local.get("visit_status"))
+        + bool(local.get("open_now"))
+        + bool(local.get("open_sunday"))
+    )
     # An area plus a cuisine/budget/scene is already a self-contained request.
-    if sum(bool(group) for group in groups) + (local.get("budget") is not None) != 1:
+    if filter_count != 1:
         return False
-    remainder = normalize_search_text(text)
+    remainder = normalize_search_text(strip_status_and_time_phrases(text))
     terms = [term for group in groups for term in group]
     if local.get("budget") is not None:
         terms.append(str(local["budget"]))
@@ -196,9 +221,15 @@ def is_short_followup_answer(text: str) -> bool:
 
 def has_recommendation_constraints(text: str) -> bool:
     local = sanitize_recommendation_intent(rule_based_recommendation_intent(text))
-    return any(list_from_intent(local, key) for key in (
-        "area_terms", "food_terms", "scene_terms", "exclude_terms",
-    )) or local.get("budget") is not None
+    return (
+        any(list_from_intent(local, key) for key in (
+            "area_terms", "food_terms", "scene_terms", "exclude_terms",
+        ))
+        or local.get("budget") is not None
+        or bool(local.get("visit_status"))
+        or bool(local.get("open_now"))
+        or bool(local.get("open_sunday"))
+    )
 
 
 def message_followup_context(message: discord.Message) -> RecommendationContext | None:
@@ -253,6 +284,226 @@ intents = discord.Intents.default()
 intents.message_content = True
 
 
+VISIT_STATUS_CHOICES = [
+    app_commands.Choice(name="想去（口袋名單）", value="wishlist"),
+    app_commands.Choice(name="已吃過（踩點）", value="visited"),
+]
+MARK_VISITED_CHOICES = [
+    app_commands.Choice(name="已吃過（踩點）", value="visited"),
+    app_commands.Choice(name="想去（口袋名單）", value="wishlist"),
+]
+VISIT_STATUS_LABELS = {
+    "wishlist": "想去（口袋名單）",
+    "visited": "已吃過（踩點）",
+}
+TABELOG_STATUS_BADGES = {
+    "closed": "[閉店]",
+    "relocated": "[移転]",
+    "paused": "[掲載保留]",
+}
+WISHLIST_INTENT_PHRASES = (
+    "口袋名單",
+    "口袋名单",
+    "還沒吃過",
+    "还没吃过",
+    "沒吃過",
+    "没吃过",
+    "未吃過",
+    "未吃过",
+    "行きたい",
+    "未訪問",
+    "想去",
+    "未吃",
+)
+VISITED_INTENT_PHRASES = (
+    "已吃過",
+    "已吃过",
+    "吃過了",
+    "吃过了",
+    "踩點過",
+    "踩点过",
+    "訪問済み",
+    "訪問済",
+    "吃過",
+    "吃过",
+    "再訪",
+)
+OPEN_NOW_INTENT_PHRASES = (
+    "現在營業中",
+    "现在营业中",
+    "今開いている",
+    "正在營業",
+    "正在营业",
+    "現在有開",
+    "现在有开",
+    "現在營業",
+    "现在营业",
+    "今開いてる",
+    "營業中",
+    "营业中",
+    "正營業",
+    "正营业",
+    "営業中",
+)
+OPEN_SUNDAY_INTENT_PHRASES = (
+    "日曜開いている",
+    "日曜日開いてる",
+    "日曜日営業",
+    "日曜開いてる",
+    "星期日有開",
+    "星期日有开",
+    "星期天有開",
+    "星期天有开",
+    "禮拜天有開",
+    "礼拜天有开",
+    "禮拜日有開",
+    "礼拜日有开",
+    "星期日營業",
+    "週日有開",
+    "周日有开",
+    "週日營業",
+    "日曜営業",
+)
+_ALL_STATUS_AND_TIME_PHRASES = tuple(
+    sorted(
+        {
+            *WISHLIST_INTENT_PHRASES,
+            *VISITED_INTENT_PHRASES,
+            *OPEN_NOW_INTENT_PHRASES,
+            *OPEN_SUNDAY_INTENT_PHRASES,
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_NORMALIZED_STATUS_AND_TIME_PHRASES = frozenset(
+    normalize_search_text(phrase) for phrase in _ALL_STATUS_AND_TIME_PHRASES
+)
+
+
+def current_tokyo_now() -> dt.datetime:
+    """Return current Asia/Tokyo timestamp (patchable for deterministic tests)."""
+    return dt.datetime.now(TOKYO_TZ)
+
+
+def _unwrap_choice(value: app_commands.Choice[str] | str | None) -> str | None:
+    if isinstance(value, app_commands.Choice):
+        return value.value
+    return value
+
+
+def _extracted_wave2_fields(extracted: object) -> dict[str, object]:
+    latitude = getattr(extracted, "latitude", None)
+    longitude = getattr(extracted, "longitude", None)
+    if latitude is None or longitude is None:
+        coords = extract_coordinates_from_google_maps_url(
+            sanitize_url(getattr(extracted, "google_maps_url", None))
+        )
+        if coords is not None:
+            latitude, longitude = coords
+        else:
+            latitude, longitude = None, None
+    hours_text = getattr(extracted, "business_hours_text", None)
+    hours_json = serialize_business_hours(hours_text) if hours_text else None
+    tabelog_status = getattr(extracted, "tabelog_status", "open") or "open"
+    return {
+        "latitude": latitude,
+        "longitude": longitude,
+        "business_hours_json": hours_json,
+        "tabelog_status": tabelog_status,
+    }
+
+
+def format_restaurant_status_tags(restaurant: Restaurant) -> str:
+    tags: list[str] = []
+    if getattr(restaurant, "visit_status", "wishlist") == "visited":
+        tags.append("[已吃過]")
+    tabelog_badge = TABELOG_STATUS_BADGES.get(
+        getattr(restaurant, "tabelog_status", "open") or "open"
+    )
+    if tabelog_badge:
+        tags.append(tabelog_badge)
+    return " ".join(tags)
+
+
+def extract_status_and_time_filters(text: str) -> tuple[str | None, bool, bool]:
+    """Detect visit_status, open_now, and open_sunday intents from Chinese/Japanese text."""
+    working = text
+    visit_status: str | None = None
+    for phrase in WISHLIST_INTENT_PHRASES:
+        if phrase in working:
+            visit_status = "wishlist"
+            working = working.replace(phrase, " ")
+    if visit_status is None:
+        for phrase in VISITED_INTENT_PHRASES:
+            if phrase in working:
+                visit_status = "visited"
+                break
+    open_now = any(phrase in text for phrase in OPEN_NOW_INTENT_PHRASES)
+    open_sunday = any(phrase in text for phrase in OPEN_SUNDAY_INTENT_PHRASES)
+    return visit_status, open_now, open_sunday
+
+
+def strip_status_and_time_phrases(text: str) -> str:
+    """Remove status/time filter phrases so they never leak into food/area/exclude terms."""
+    cleaned = text
+    for phrase in _ALL_STATUS_AND_TIME_PHRASES:
+        if phrase in cleaned:
+            cleaned = cleaned.replace(phrase, " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_status_or_time_phrase(term: str) -> bool:
+    return normalize_search_text(term) in _NORMALIZED_STATUS_AND_TIME_PHRASES
+
+
+def is_recommendable_restaurant(restaurant: Restaurant) -> bool:
+    return (getattr(restaurant, "tabelog_status", "open") or "open") != "closed"
+
+
+def restaurant_business_schedule(restaurant: Restaurant) -> dict[str, object]:
+    return deserialize_business_hours(
+        getattr(restaurant, "business_hours_json", None),
+        fallback_text=getattr(restaurant, "business_hours_text", None),
+    )
+
+
+def restaurant_open_now_state(
+    restaurant: Restaurant, *, now: dt.datetime | None = None
+) -> bool | None:
+    return is_open_at(
+        restaurant_business_schedule(restaurant),
+        current_tokyo_now() if now is None else now,
+    )
+
+
+def restaurant_open_sunday_state(restaurant: Restaurant) -> bool | None:
+    return is_open_on_sunday(restaurant_business_schedule(restaurant))
+
+
+def restaurant_hours_match_rank(
+    restaurant: Restaurant,
+    intent: dict[str, object],
+    *,
+    now: dt.datetime | None = None,
+) -> int | None:
+    """Return None when proven closed for requested hours; else count of proven-open checks."""
+    rank = 0
+    if intent.get("open_now"):
+        open_state = restaurant_open_now_state(restaurant, now=now)
+        if open_state is False:
+            return None
+        if open_state is True:
+            rank += 1
+    if intent.get("open_sunday"):
+        sunday_state = restaurant_open_sunday_state(restaurant)
+        if sunday_state is False:
+            return None
+        if sunday_state is True:
+            rank += 1
+    return rank
+
+
 class RestaurantSelect(discord.ui.Select):
     """查詢結果用的餐廳下拉選單。
 
@@ -264,7 +515,9 @@ class RestaurantSelect(discord.ui.Select):
         options = [
             discord.SelectOption(
                 label=r.name[:100],
-                description=f"{r.category} {r.area or ''}".strip()[:100],
+                description=" ".join(
+                    part for part in (r.category, r.area or "", format_restaurant_status_tags(r)) if part
+                )[:100],
                 value=str(r.id),
             )
             for r in restaurants[:25]
@@ -427,10 +680,15 @@ def filter_restaurants_by_keyword(restaurants: list[Restaurant], keyword: str) -
 
 
 def format_restaurant_list_line(restaurant: Restaurant, *, max_len: int = 200) -> str:
-    line = f"ID {restaurant.id}: {restaurant.name}（{restaurant.category} {restaurant.area or ''}）".strip()
-    if len(line) > max_len:
-        return line[: max_len - 3].rstrip() + "..."
-    return line
+    badges = format_restaurant_status_tags(restaurant)
+    suffix = f" {badges}" if badges else ""
+    base = f"ID {restaurant.id}: {restaurant.name}（{restaurant.category} {restaurant.area or ''}）".strip()
+    if len(base) + len(suffix) <= max_len:
+        return f"{base}{suffix}"
+    if suffix and len(suffix) + 4 < max_len:
+        return base[: max_len - len(suffix) - 3].rstrip() + "..." + suffix
+    line = f"{base}{suffix}"
+    return line[: max_len - 3].rstrip() + "..."
 
 
 def paginate_restaurant_list(
@@ -987,6 +1245,7 @@ async def auto_save_restaurant_from_message(message: discord.Message) -> None:
         )
         return
 
+    wave2 = _extracted_wave2_fields(result)
     restaurant_id = db.add_restaurant(
         name=result.name,
         category=result.category,
@@ -1000,15 +1259,19 @@ async def auto_save_restaurant_from_message(message: discord.Message) -> None:
         created_by="auto-save",
         recommended_by=getattr(message.author, "display_name", str(message.author)),
         image_url=sanitize_url(result.image_url, image=True),
-        lunch_budget_text=result.lunch_budget_text,
-        lunch_budget_min=result.lunch_budget_min,
-        lunch_budget_max=result.lunch_budget_max,
-        dinner_budget_text=result.dinner_budget_text,
-        dinner_budget_min=result.dinner_budget_min,
-        dinner_budget_max=result.dinner_budget_max,
-        price_updated_at=result.price_updated_at,
-        business_hours_text=result.business_hours_text,
-        business_hours_updated_at=result.business_hours_updated_at,
+        lunch_budget_text=getattr(result, "lunch_budget_text", None),
+        lunch_budget_min=getattr(result, "lunch_budget_min", None),
+        lunch_budget_max=getattr(result, "lunch_budget_max", None),
+        dinner_budget_text=getattr(result, "dinner_budget_text", None),
+        dinner_budget_min=getattr(result, "dinner_budget_min", None),
+        dinner_budget_max=getattr(result, "dinner_budget_max", None),
+        price_updated_at=getattr(result, "price_updated_at", None),
+        business_hours_text=getattr(result, "business_hours_text", None),
+        business_hours_updated_at=getattr(result, "business_hours_updated_at", None),
+        latitude=wave2["latitude"],
+        longitude=wave2["longitude"],
+        business_hours_json=wave2["business_hours_json"],
+        tabelog_status=wave2["tabelog_status"],
     )
     restaurant = db.get(restaurant_id)
     await message.reply(
@@ -1137,6 +1400,7 @@ async def save_extracted_restaurant(
         )
         return
 
+    wave2 = _extracted_wave2_fields(result)
     restaurant_id = db.add_restaurant(
         name=result.name,
         category=result.category,
@@ -1150,15 +1414,19 @@ async def save_extracted_restaurant(
         created_by=interaction.user.display_name,
         recommended_by=recommended_by,
         image_url=sanitize_url(result.image_url, image=True),
-        lunch_budget_text=result.lunch_budget_text,
-        lunch_budget_min=result.lunch_budget_min,
-        lunch_budget_max=result.lunch_budget_max,
-        dinner_budget_text=result.dinner_budget_text,
-        dinner_budget_min=result.dinner_budget_min,
-        dinner_budget_max=result.dinner_budget_max,
-        price_updated_at=result.price_updated_at,
-        business_hours_text=result.business_hours_text,
-        business_hours_updated_at=result.business_hours_updated_at,
+        lunch_budget_text=getattr(result, "lunch_budget_text", None),
+        lunch_budget_min=getattr(result, "lunch_budget_min", None),
+        lunch_budget_max=getattr(result, "lunch_budget_max", None),
+        dinner_budget_text=getattr(result, "dinner_budget_text", None),
+        dinner_budget_min=getattr(result, "dinner_budget_min", None),
+        dinner_budget_max=getattr(result, "dinner_budget_max", None),
+        price_updated_at=getattr(result, "price_updated_at", None),
+        business_hours_text=getattr(result, "business_hours_text", None),
+        business_hours_updated_at=getattr(result, "business_hours_updated_at", None),
+        latitude=wave2["latitude"],
+        longitude=wave2["longitude"],
+        business_hours_json=wave2["business_hours_json"],
+        tabelog_status=wave2["tabelog_status"],
     )
 
     restaurant = db.get(restaurant_id)
@@ -1444,6 +1712,21 @@ def merge_followup_request(
         merged["budget"] = local["budget"]
     elif not isinstance(intent.get("budget"), int):
         merged["budget"] = context.intent.get("budget")
+    merged["visit_status"] = (
+        local.get("visit_status")
+        or context.intent.get("visit_status")
+        or intent.get("visit_status")
+    )
+    merged["open_now"] = bool(
+        local.get("open_now")
+        or context.intent.get("open_now")
+        or intent.get("open_now")
+    )
+    merged["open_sunday"] = bool(
+        local.get("open_sunday")
+        or context.intent.get("open_sunday")
+        or intent.get("open_sunday")
+    )
     # Rebuild searchable text rather than concatenating obsolete areas/cuisines.
     merged["expanded_terms"] = unique_texts([
         alias for food in list_from_intent(merged, "food_terms")
@@ -1469,7 +1752,9 @@ async def route_mention_text(
     food_preference = looks_like_food_preference(text) and bool(re.search(
         r"想吃|想喝|想要|要吃|吃點|食べたい|食べる|飲みたい|\b(?:want|craving)\b", text, re.I,
     ))
-    if context is not None or request is not None or food_preference:
+    visit_filter, open_now_filter, open_sunday_filter = extract_status_and_time_filters(text)
+    has_status_or_time_filter = bool(visit_filter or open_now_filter or open_sunday_filter)
+    if context is not None or request is not None or food_preference or has_status_or_time_filter:
         request = text if request is None else request
         if context is None:
             await send_recommendations(target, request)
@@ -1537,7 +1822,16 @@ async def send_recommendations(
         )
         intent = merge_recommendation_intents(inferred, carried)
         # Inference sees the full merged request, but cannot silently change its constraints.
-        for key in ("area_terms", "food_terms", "exclude_terms", "budget", "response_japanese"):
+        for key in (
+            "area_terms",
+            "food_terms",
+            "exclude_terms",
+            "budget",
+            "response_japanese",
+            "visit_status",
+            "open_now",
+            "open_sunday",
+        ):
             intent[key] = carried[key]
     else:
         intent = await asyncio.to_thread(
@@ -1570,6 +1864,7 @@ def build_recommendation_response(
     intent = intent if intent is not None else infer_recommendation_intent(
         request, memory_context=memory_context, previous_exchange=previous_exchange,
     )
+    now = current_tokyo_now()
     areas = list_from_intent(intent, "area_terms")
     candidates = recommendation_candidates(
         request,
@@ -1580,14 +1875,36 @@ def build_recommendation_response(
     japanese = intent.get("response_japanese", recommendation_is_japanese(request))
     broad = recommendation_is_broad(request, intent)
     used_area_fallback = False
+    used_visit_status_fallback = False
     food_request = " ".join(requested_food_terms(intent))
     if food_request:
         candidates = [r for r in candidates if restaurant_matches_requested_food(r, food_request)]
+    if not candidates and intent.get("visit_status"):
+        relaxed_intent = {**intent, "visit_status": None}
+        relaxed_candidates = recommendation_candidates(
+            request,
+            memory_context=memory_context,
+            intent=relaxed_intent,
+            limit=10,
+        )
+        if food_request:
+            relaxed_candidates = [
+                r for r in relaxed_candidates if restaurant_matches_requested_food(r, food_request)
+            ]
+        if relaxed_candidates:
+            candidates = relaxed_candidates
+            used_visit_status_fallback = True
     if not candidates:
         candidates = no_match_alternatives(request, intent)
         used_area_fallback = bool(candidates)
     if not candidates:
-        notice = recommendation_no_match_notice(request, intent, japanese=japanese)
+        only_closed_matched = any(not is_recommendable_restaurant(r) for r in db.all())
+        notice = recommendation_no_match_notice(
+            request,
+            intent,
+            japanese=japanese,
+            only_closed_matched=only_closed_matched,
+        )
         if areas:
             return notice + ("近くの別のエリアでもいい？" if japanese else "附近其他地區也可以嗎？")
         return notice + ("別のエリアや料理でもいい？" if japanese else "要不要換個地區或料理試試？")
@@ -1607,14 +1924,31 @@ def build_recommendation_response(
         if restaurant.id in by_id and restaurant.id not in seen:
             choices.append((by_id[restaurant.id], reason))
             seen.add(restaurant.id)
-    if broad or used_area_fallback:
-        ordered = diversify_recommendations([r for r, _ in choices], limit=3)
-        reasons = {r.id: reason for r, reason in choices}
-        choices = [(r, reasons[r.id]) for r in ordered]
-    else:
-        choices = choices[:3]
+    ordered = select_ordered_recommendations(
+        [r for r, _ in choices],
+        intent=intent,
+        limit=3,
+        diversify=bool(broad or used_area_fallback),
+        now=now,
+    )
+    reasons = {r.id: reason for r, reason in choices}
+    choices = [(r, reasons[r.id]) for r in ordered]
 
     lines = []
+    if used_visit_status_fallback:
+        requested_visit = intent.get("visit_status")
+        if japanese:
+            lines.append(
+                "条件に合う「行きたい」のお店がまだないので、訪問済みの記録から提案するね。"
+                if requested_visit == "wishlist"
+                else "条件に合う「訪問済み」のお店がまだないので、行きたいリストから提案するね。"
+            )
+        else:
+            lines.append(
+                "目前還沒有符合條件的「想去（口袋名單）」店家，先提供已吃過的紀錄參考："
+                if requested_visit == "wishlist"
+                else "目前還沒有符合條件的「已吃過」店家，先提供口袋名單（想去）的紀錄參考："
+            )
     if used_area_fallback:
         lines.append(recommendation_no_match_notice(request, intent, japanese=japanese))
     budget_request = recommendation_budget(intent, request) is not None or any(
@@ -1682,7 +2016,7 @@ def restaurant_matches_requested_food(restaurant: Restaurant, request: str) -> b
 
 def no_match_alternatives(request: str, intent: dict[str, object]) -> list[Restaurant]:
     """One local option, a related cuisine elsewhere, then up to one more real shop."""
-    restaurants = db.all()
+    restaurants = [r for r in db.all() if is_recommendable_restaurant(r)]
     eligible = area_fallback_candidates(restaurants, intent, limit=len(restaurants))
     areas = list_from_intent(intent, "area_terms")
     local = filter_restaurants_by_area(eligible, areas) if areas else []
@@ -1706,27 +2040,55 @@ def no_match_alternatives(request: str, intent: dict[str, object]) -> list[Resta
     return result
 
 
-def recommendation_no_match_notice(request: str, intent: dict[str, object], *, japanese: bool) -> str:
+def recommendation_no_match_notice(
+    request: str,
+    intent: dict[str, object],
+    *,
+    japanese: bool,
+    only_closed_matched: bool = False,
+) -> str:
     area = "、".join(list_from_intent(intent, "area_terms"))
     foods = requested_food_terms(intent)
     food = ("ピザ" if japanese else "披薩") if requests_pizza(" ".join(foods)) else "、".join(foods[:2])
+    qualifiers: list[str] = []
+    if intent.get("open_now"):
+        qualifiers.append("現在営業中" if japanese else "現在營業中")
+    if intent.get("open_sunday"):
+        qualifiers.append("日曜営業" if japanese else "週日有開")
+    if intent.get("visit_status") == "wishlist":
+        qualifiers.append("行きたい" if japanese else "想去")
+    elif intent.get("visit_status") == "visited":
+        qualifiers.append("訪問済み" if japanese else "已吃過")
+    if only_closed_matched and not intent.get("open_now"):
+        qualifiers.append("営業中" if japanese else "營業中")
     if japanese:
-        return f"{area + 'では' if area else ''}{food or '条件に合う料理'}のお店はまだ記録がないよ。"
-    if area and food:
+        target = "・".join(part for part in [*qualifiers, food] if part) or "条件に合う料理"
+        return f"{area + 'では' if area else ''}{target}のお店はまだ記録がないよ。"
+    target = "、".join(part for part in [*qualifiers, food] if part)
+    if area and food and not qualifiers:
         return f"這個地區還沒找到指定料理：{area}尚未記錄符合「{food}」的店。"
-    return f"{area or '目前'}尚未記錄符合「{food or '這些條件'}」的店。"
+    if area and target:
+        return f"{area}尚未記錄符合「{target}」的店。"
+    return f"{area or '目前'}尚未記錄符合「{target or '這些條件'}」的店。"
 
 
 def recommendation_is_japanese(request: str) -> bool:
     """Chinese wording wins over kana occurring in a Japanese shop/area name."""
-    if re.search(r"推薦|想吃|想喝|想要|好吃|有沒有|餐廳|哪[裡裏間家種]|便宜|預算|幫我|請問|晚餐|午餐|約會|聚餐|宵夜|拉麵", request):
+    if re.search(
+        r"推薦|想吃|想喝|想要|想去|口袋名單|已吃過|吃過|現在有開|營業中|週日有開|星期日有開|"
+        r"禮拜天有開|禮拜日有開|好吃|有沒有|餐廳|哪[裡裏間家種]|便宜|預算|幫我|請問|晚餐|午餐|約會|聚餐|宵夜|拉麵",
+        request,
+    ):
         return False
-    return bool(re.search(r"[ぁ-ゖァ-ヺ]|和食|洋食|寿司|焼肉|昼食|夕食|予算|安い|深夜", request))
+    return bool(re.search(
+        r"[ぁ-ゖァ-ヺ]|和食|洋食|寿司|焼肉|昼食|夕食|予算|安い|深夜|営業中|日曜営業|未訪問|訪問済",
+        request,
+    ))
 
 
 def recommendation_is_broad(request: str, intent: dict[str, object]) -> bool:
     """Scenes/areas alone do not specify a cuisine, even if AI expands them."""
-    normalized = normalize_search_text(request)
+    normalized = normalize_search_text(strip_status_and_time_phrases(request))
     for term in list_from_intent(intent, "exclude_terms"):
         normalized = normalized.replace(normalize_search_text(term), " ")
     restaurants = db.all()
@@ -1752,6 +2114,35 @@ def diversify_recommendations(restaurants: list[Restaurant], limit: int) -> list
     return (selected + [r for r in restaurants if r.id not in seen])[:limit]
 
 
+def select_ordered_recommendations(
+    restaurants: list[Restaurant],
+    *,
+    intent: dict[str, object],
+    limit: int,
+    diversify: bool,
+    now: dt.datetime | None = None,
+) -> list[Restaurant]:
+    """Rank proven-open shops ahead of unknown-hours shops when time filters are active."""
+    if not (intent.get("open_now") or intent.get("open_sunday")):
+        return diversify_recommendations(restaurants, limit=limit) if diversify else restaurants[:limit]
+    grouped: dict[int, list[Restaurant]] = {}
+    for restaurant in restaurants:
+        rank = restaurant_hours_match_rank(restaurant, intent, now=now)
+        if rank is None:
+            continue
+        grouped.setdefault(rank, []).append(restaurant)
+    selected: list[Restaurant] = []
+    for rank in sorted(grouped, reverse=True):
+        tier = grouped[rank]
+        remaining = limit - len(selected)
+        if remaining <= 0:
+            break
+        selected.extend(
+            diversify_recommendations(tier, limit=remaining) if diversify else tier[:remaining]
+        )
+    return selected[:limit]
+
+
 def recommendation_candidates(
     request: str,
     memory_context: str = "",
@@ -1760,28 +2151,42 @@ def recommendation_candidates(
 ) -> list[Restaurant]:
     """Score saved restaurants against a natural language request."""
 
-    restaurants = db.all()
-    scored: list[tuple[int, int, Restaurant]] = []
+    restaurants = [r for r in db.all() if is_recommendable_restaurant(r)]
+    scored: list[tuple[int, int, int, Restaurant]] = []
     intent = intent or infer_recommendation_intent(request, memory_context=memory_context)
+    now = current_tokyo_now()
     budget = recommendation_budget(intent, request)
     tokens = recommendation_tokens(request)
     intent_tokens = recommendation_tokens(" ".join(intent_search_terms(intent)))
     memory_tokens = recommendation_tokens(memory_context)[:25] if memory_context else []
     area_terms = list_from_intent(intent, "area_terms")
     food_terms = requested_food_terms(intent)
+    requested_visit = intent.get("visit_status")
+    open_now = bool(intent.get("open_now"))
+    open_sunday = bool(intent.get("open_sunday"))
     search_pool = filter_restaurants_by_area(restaurants, area_terms)
+    if requested_visit in {"wishlist", "visited"}:
+        search_pool = [
+            r for r in search_pool
+            if (getattr(r, "visit_status", "wishlist") or "wishlist") == requested_visit
+        ]
     include_area_score = not area_terms
     pizza_request = requests_pizza(" ".join(food_terms))
     if area_terms:
         tokens = remove_area_tokens(tokens, area_terms)
         intent_tokens = remove_area_tokens(intent_tokens, area_terms)
+    exclude_tokens = recommendation_tokens(" ".join(list_from_intent(intent, "exclude_terms")))
+    has_non_food_filter = bool(area_terms or requested_visit or open_now or open_sunday)
     for restaurant in search_pool:
+        hours_rank = restaurant_hours_match_rank(restaurant, intent, now=now)
+        if hours_rank is None:
+            continue
         # Filter before applying the candidate limit so generic Italian shops cannot
         # crowd out a shop with an actual pizza record.
         if pizza_request and not restaurant_has_recorded_pizza(restaurant):
             continue
         score = score_restaurant_for_request(restaurant, tokens, budget, include_area=include_area_score)
-        if area_terms and not food_terms:
+        if has_non_food_filter and not food_terms:
             score += 1
         if intent_tokens:
             score += score_restaurant_for_request(
@@ -1790,7 +2195,6 @@ def recommendation_candidates(
                 budget,
                 include_area=include_area_score,
             )
-        exclude_tokens = recommendation_tokens(" ".join(list_from_intent(intent, "exclude_terms")))
         if exclude_tokens and score_restaurant_for_request(restaurant, exclude_tokens, None) > 0:
             continue
         if memory_tokens:
@@ -1800,17 +2204,25 @@ def recommendation_candidates(
             elif len(tokens) <= 1 and memory_score > 0:
                 score = min(3, memory_score)
         if score > 0:
-            scored.append((score, -restaurant.id, restaurant))
+            scored.append((hours_rank, score, -restaurant.id, restaurant))
     scored.sort(reverse=True)
-    result = [restaurant for _, _, restaurant in scored]
+    result = [restaurant for _, _, _, restaurant in scored]
     if recommendation_is_broad(request, intent):
         if len(result) < 3:
             # Preserve explicit area and exclusions; do not imply a scene is verified.
-            remaining = area_fallback_candidates(search_pool, intent, limit=len(search_pool))
-            remaining.sort(key=lambda r: bool(r.business_hours_text) + bool(recommendation_comments(r)), reverse=True)
+            remaining = area_fallback_candidates(search_pool, intent, limit=len(search_pool), now=now)
+            remaining.sort(
+                key=lambda r: (
+                    restaurant_hours_match_rank(r, intent, now=now) or 0,
+                    bool(r.business_hours_text) + bool(recommendation_comments(r)),
+                ),
+                reverse=True,
+            )
             seen = {r.id for r in result}
             result.extend(r for r in remaining if r.id not in seen)
-        return diversify_recommendations(result, limit=limit)
+        return select_ordered_recommendations(
+            result, intent=intent, limit=limit, diversify=True, now=now
+        )
     return result[:limit]
 
 
@@ -1818,21 +2230,29 @@ def area_fallback_candidates(
     restaurants: list[Restaurant],
     intent: dict[str, object],
     limit: int = 10,
+    *,
+    now: dt.datetime | None = None,
 ) -> list[Restaurant]:
     """When a requested area exists but the requested food does not, suggest other local saved spots."""
 
     budget = recommendation_budget(intent, "")
     exclude_tokens = recommendation_tokens(" ".join(list_from_intent(intent, "exclude_terms")))
-    scored: list[tuple[int, int, Restaurant]] = []
+    check_now = current_tokyo_now() if now is None else now
+    scored: list[tuple[int, int, int, Restaurant]] = []
     for restaurant in restaurants:
+        if not is_recommendable_restaurant(restaurant):
+            continue
+        hours_rank = restaurant_hours_match_rank(restaurant, intent, now=check_now)
+        if hours_rank is None:
+            continue
         if exclude_tokens and score_restaurant_for_request(restaurant, exclude_tokens, None) > 0:
             continue
         score = 1
         if budget and restaurant_matches_budget(restaurant, budget):
             score += 2
-        scored.append((score, -restaurant.id, restaurant))
+        scored.append((hours_rank, score, -restaurant.id, restaurant))
     scored.sort(reverse=True)
-    return [restaurant for _, _, restaurant in scored[:limit]]
+    return [restaurant for _, _, _, restaurant in scored[:limit]]
 
 
 def remove_area_tokens(tokens: list[str], area_terms: list[str]) -> list[str]:
@@ -1897,7 +2317,7 @@ def restaurant_matches_area_terms(restaurant: Restaurant, normalized_terms: set[
 def recommendation_tokens(request: str) -> list[str]:
     """Split a request into normalized searchable tokens."""
 
-    text = cleanup_search_keyword(request)
+    text = cleanup_search_keyword(strip_status_and_time_phrases(request))
     text = re.sub(r"[、，。！？!?/｜|]+", " ", text)
     stop_words = {
         "找",
@@ -1997,6 +2417,9 @@ def infer_recommendation_intent(
                         "\"scene_terms\":[\"場景/需求詞\"],"
                         "\"exclude_terms\":[\"不要的詞\"],"
                         "\"budget\":數字或null,"
+                        "\"visit_status\":\"wishlist\"或\"visited\"或null,"
+                        "\"open_now\":true或false,"
+                        "\"open_sunday\":true或false,"
                         "\"expanded_terms\":[\"可搜尋同義詞\"]}。"
                         "例：'人在橫濱 想要喝到吐' => area_terms 橫濱, food/scene 包含 居酒屋、酒、飲み、バル。"
                         "例：'新宿 燒烤' => area_terms 新宿, food_terms 包含 燒肉、焼肉、焼鳥、串燒。"
@@ -2034,6 +2457,12 @@ def infer_recommendation_intent(
                     intent[key] = explicit[key]
             if isinstance(explicit.get("budget"), int):
                 intent["budget"] = explicit["budget"]
+            if explicit.get("visit_status") is not None:
+                intent["visit_status"] = explicit["visit_status"]
+            if explicit.get("open_now"):
+                intent["open_now"] = True
+            if explicit.get("open_sunday"):
+                intent["open_sunday"] = True
         return intent
     except Exception:
         print("recommendation intent inference failed; using local search terms")
@@ -2098,27 +2527,51 @@ def sanitize_recommendation_intent(intent: dict[str, object]) -> dict[str, objec
                 if normalized in known_normalized or known_normalized in normalized:
                     area_terms.append(known_label)
                     break
-    cleaned["area_terms"] = unique_texts(area_terms)
-    cleaned["food_terms"] = requested_food_terms(cleaned)
+    cleaned["area_terms"] = [
+        area for area in unique_texts(area_terms) if not _is_status_or_time_phrase(area)
+    ]
+    cleaned["exclude_terms"] = [
+        term for term in list_from_intent(cleaned, "exclude_terms")
+        if not _is_status_or_time_phrase(term)
+    ]
+    cleaned["food_terms"] = [
+        term for term in requested_food_terms(cleaned)
+        if not _is_status_or_time_phrase(term)
+    ]
+    raw_visit = intent.get("visit_status")
+    if isinstance(raw_visit, str) and raw_visit.strip():
+        visit_key = normalize_search_text(raw_visit)
+        if visit_key in {"wishlist", *(normalize_search_text(p) for p in WISHLIST_INTENT_PHRASES)}:
+            cleaned["visit_status"] = "wishlist"
+        elif visit_key in {"visited", "踩點", *(normalize_search_text(p) for p in VISITED_INTENT_PHRASES)}:
+            cleaned["visit_status"] = "visited"
+        else:
+            cleaned["visit_status"] = None
+    else:
+        cleaned["visit_status"] = None
+    cleaned["open_now"] = bool(intent.get("open_now"))
+    cleaned["open_sunday"] = bool(intent.get("open_sunday"))
     return cleaned
 
 
 def rule_based_recommendation_intent(request: str) -> dict[str, object]:
     """Local fallback intent expansion for common casual phrases."""
 
-    terms = recommendation_tokens(request)
-    normalized = normalize_search_text(request)
+    visit_status, open_now, open_sunday = extract_status_and_time_filters(request)
+    cleaned_request = strip_status_and_time_phrases(request)
+    terms = recommendation_tokens(cleaned_request)
+    normalized = normalize_search_text(cleaned_request)
     area_terms: list[str] = []
     food_terms: list[str] = []
     scene_terms: list[str] = []
     expanded_terms: list[str] = []
-    food_terms.extend(food_words_in_text(request))
+    food_terms.extend(food_words_in_text(cleaned_request))
 
     known = recommendation_known_values()
     for area in known["areas"]:
         if normalize_search_text(area) in normalized:
             area_terms.append(area)
-    request_area = normalize_area(request)
+    request_area = normalize_area(cleaned_request)
     if request_area:
         area_terms.append(request_area)
     area_aliases = [
@@ -2131,30 +2584,30 @@ def rule_based_recommendation_intent(request: str) -> dict[str, object]:
         if normalize_search_text(needle) in normalized:
             area_terms.extend(values)
 
-    if any(word in request for word in ["喝到吐", "喝酒", "小酌", "飲み", "酒"]):
+    if any(word in cleaned_request for word in ["喝到吐", "喝酒", "小酌", "飲み", "酒"]):
         food_terms.extend(["居酒屋", "バル", "焼鳥", "串燒", "串焼き"])
         scene_terms.extend(["喝酒", "聚餐", "下班"])
         expanded_terms.extend(["酒", "飲み", "居酒屋", "バル"])
-    if any(word in request for word in ["燒烤", "烧烤", "烤肉", "串燒", "串烧"]):
+    if any(word in cleaned_request for word in ["燒烤", "烧烤", "烤肉", "串燒", "串烧"]):
         food_terms.extend(["燒肉", "焼肉", "焼鳥", "串燒", "串焼き", "ホルモン"])
         expanded_terms.extend(["燒肉", "焼肉", "焼鳥", "串"])
-    if any(word in request for word in ["下班", "仕事帰り", "晚餐", "晚上", "傍晚", "夕方", "夜"]):
+    if any(word in cleaned_request for word in ["下班", "仕事帰り", "晚餐", "晚上", "傍晚", "夕方", "夜"]):
         scene_terms.extend(["晚餐", "傍晚", "下班", "營業中"])
-    if any(word in request for word in ["便宜", "省錢", "安い", "便宜一點"]):
+    if any(word in cleaned_request for word in ["便宜", "省錢", "安い", "便宜一點"]):
         scene_terms.extend(["便宜", "平價"])
-    if any(word in request for word in ["一個人", "自己", "ひとり", "單人"]):
+    if any(word in cleaned_request for word in ["一個人", "自己", "ひとり", "單人"]):
         scene_terms.extend(["一個人", "吧台", "快速"])
 
     # Prefer a recognized dish so an unspaced Chinese sentence stops at its noun.
-    food_pattern = "|".join(re.escape(food) for food in sorted(food_words_in_text(request), key=len, reverse=True))
+    food_pattern = "|".join(re.escape(food) for food in sorted(food_words_in_text(cleaned_request), key=len, reverse=True))
     noun = (food_pattern + "|" if food_pattern else "") + r"[^\s，,。！？!?]+"
     exclude_terms = re.findall(
-        rf"(?:不要|不吃|排除|避開|不想吃|without\s+)({noun})", request, re.I,
+        rf"(?:不要|不吃|排除|避開|不想吃|without\s+)({noun})", cleaned_request, re.I,
     )
     # Japanese puts the excluded noun BEFORE the marker (e.g. ラーメン以外).
     japanese_noun = r"[^\s，,。！？!?、のはがをでに]+"
-    for marker in re.finditer(r"(?:は|が|を)?(?:なし|以外|抜き)", request, re.I):
-        preceding = request[:marker.start()]
+    for marker in re.finditer(r"(?:は|が|を)?(?:なし|以外|抜き)", cleaned_request, re.I):
+        preceding = cleaned_request[:marker.start()]
         # Search the food suffix first so a spaceless area cannot become an exclusion.
         excluded = re.search(rf"({food_pattern})$", preceding, re.I) if food_pattern else None
         excluded_noun = excluded.group(1) if excluded is not None else ""
@@ -2178,7 +2631,10 @@ def rule_based_recommendation_intent(request: str) -> dict[str, object]:
         "food_terms": unique_texts(food_terms),
         "scene_terms": unique_texts(scene_terms),
         "exclude_terms": exclude_terms,
-        "budget": parse_first_int(request),
+        "budget": parse_first_int(cleaned_request),
+        "visit_status": visit_status,
+        "open_now": open_now,
+        "open_sunday": open_sunday,
         "expanded_terms": unique_texts([*terms, *expanded_terms]),
     }
 
@@ -2200,6 +2656,9 @@ def merge_recommendation_intents(
         merged["summary"] = summary
     budget = inferred.get("budget", fallback.get("budget"))
     merged["budget"] = budget if isinstance(budget, int) else fallback.get("budget")
+    merged["visit_status"] = fallback.get("visit_status") or inferred.get("visit_status")
+    merged["open_now"] = bool(fallback.get("open_now") or inferred.get("open_now"))
+    merged["open_sunday"] = bool(fallback.get("open_sunday") or inferred.get("open_sunday"))
     return merged
 
 
@@ -2434,6 +2893,8 @@ def rank_recommendations_with_ai(
             "lunch_budget": restaurant.lunch_budget_text,
             "dinner_budget": restaurant.dinner_budget_text,
             "business_hours": restaurant.business_hours_text,
+            "visit_status": getattr(restaurant, "visit_status", "wishlist"),
+            "tabelog_status": getattr(restaurant, "tabelog_status", "open"),
         }
         for restaurant in candidates
     ]
@@ -2775,6 +3236,69 @@ async def list_restaurants(interaction: discord.Interaction) -> None:
     )
 
 
+def update_restaurant_from_edit(
+    *,
+    restaurant_id: int,
+    name: str | None = None,
+    category: str | None = None,
+    area: str | None = None,
+    tabelog_url: str | None = None,
+    google_maps_url: str | None = None,
+    comments: str | None = None,
+    keywords: str | None = None,
+    visit_status: str | object = DB_UNSET,
+) -> Restaurant | None:
+    restaurant = db.get(restaurant_id)
+    if not restaurant:
+        return None
+    return db.update_restaurant(
+        restaurant_id=restaurant_id,
+        name=name if name is not None else restaurant.name,
+        category=category if category is not None else restaurant.category,
+        area=area if area is not None else restaurant.area,
+        tabelog_url=tabelog_url if tabelog_url is not None else restaurant.tabelog_url,
+        google_maps_url=google_maps_url if google_maps_url is not None else restaurant.google_maps_url,
+        comments=comments,
+        keywords=parse_keywords(keywords) if keywords is not None else restaurant.keywords,
+        recommended_by=restaurant.recommended_by,
+        image_url=restaurant.image_url,
+        business_hours_text=restaurant.business_hours_text,
+        business_hours_updated_at=restaurant.business_hours_updated_at,
+        visit_status=visit_status,
+        latitude=DB_UNSET,
+        longitude=DB_UNSET,
+        business_hours_json=DB_UNSET,
+        tabelog_status=DB_UNSET,
+        tabelog_status_checked_at=DB_UNSET,
+    )
+
+
+def mark_restaurant_visit_status(restaurant_id: int, status: str) -> Restaurant | None:
+    restaurant = db.get(restaurant_id)
+    if not restaurant:
+        return None
+    return db.update_restaurant(
+        restaurant_id=restaurant_id,
+        name=restaurant.name,
+        category=restaurant.category,
+        area=restaurant.area,
+        tabelog_url=restaurant.tabelog_url,
+        google_maps_url=restaurant.google_maps_url,
+        comments=None,
+        keywords=restaurant.keywords,
+        recommended_by=restaurant.recommended_by,
+        image_url=restaurant.image_url,
+        business_hours_text=restaurant.business_hours_text,
+        business_hours_updated_at=restaurant.business_hours_updated_at,
+        visit_status=normalize_visit_status(status),
+        latitude=DB_UNSET,
+        longitude=DB_UNSET,
+        business_hours_json=DB_UNSET,
+        tabelog_status=DB_UNSET,
+        tabelog_status_checked_at=DB_UNSET,
+    )
+
+
 @client.tree.command(name="edit_restaurant", description="編輯餐廳資料")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
@@ -2787,7 +3311,9 @@ async def list_restaurants(interaction: discord.Interaction) -> None:
     google_maps_url="新的 Google Maps URL，留空代表不修改",
     comments="新的評論內容，留空代表不修改",
     keywords="新的關鍵字，用逗號分隔，留空代表不修改",
+    visit_status="造訪狀態，留空代表不修改",
 )
+@app_commands.choices(visit_status=VISIT_STATUS_CHOICES)
 async def edit_restaurant(
     interaction: discord.Interaction,
     restaurant_id: int,
@@ -2798,6 +3324,7 @@ async def edit_restaurant(
     google_maps_url: str | None = None,
     comments: str | None = None,
     keywords: str | None = None,
+    visit_status: str | None = None,
 ) -> None:
     """Discord slash command：編輯餐廳。
 
@@ -2817,30 +3344,63 @@ async def edit_restaurant(
         await interaction.response.send_message(str(exc), ephemeral=True)
         return
 
-    restaurant = db.get(restaurant_id)
-    if not restaurant:
+    raw_visit = _unwrap_choice(visit_status)
+    next_visit = normalize_visit_status(raw_visit) if raw_visit is not None else DB_UNSET
+    updated = await asyncio.to_thread(
+        update_restaurant_from_edit,
+        restaurant_id=restaurant_id,
+        name=name,
+        category=category,
+        area=area,
+        tabelog_url=tabelog_url,
+        google_maps_url=google_maps_url,
+        comments=comments,
+        keywords=keywords,
+        visit_status=next_visit,
+    )
+    if not updated:
         await interaction.response.send_message(
             f"找不到 ID {restaurant_id} 的餐廳。",
             ephemeral=True,
         )
         return
 
-    updated = db.update_restaurant(
-        restaurant_id=restaurant_id,
-        name=name if name is not None else restaurant.name,
-        category=category if category is not None else restaurant.category,
-        area=area if area is not None else restaurant.area,
-        tabelog_url=tabelog_url if tabelog_url is not None else restaurant.tabelog_url,
-        google_maps_url=google_maps_url if google_maps_url is not None else restaurant.google_maps_url,
-        comments=comments,
-        keywords=parse_keywords(keywords) if keywords is not None else restaurant.keywords,
-        image_url=restaurant.image_url,
-        business_hours_text=restaurant.business_hours_text,
-        business_hours_updated_at=restaurant.business_hours_updated_at,
-    )
     await interaction.response.send_message(
         "已更新餐廳資料。",
-        embed=restaurant_embed(updated) if updated else None,
+        embed=restaurant_embed(updated),
+        ephemeral=False,
+    )
+
+
+@client.tree.command(name="mark_visited", description="標記餐廳為已吃過（踩點）或想去（口袋名單）")
+@app_commands.describe(
+    restaurant_id="要更新狀態的餐廳 ID",
+    status="造訪狀態（預設：已吃過）",
+)
+@app_commands.choices(status=MARK_VISITED_CHOICES)
+async def mark_visited(
+    interaction: discord.Interaction,
+    restaurant_id: int,
+    status: str = "visited",
+) -> None:
+    """Discord slash command：更新餐廳的造訪狀態。"""
+
+    if hasattr(interaction, "channel") and await reject_disallowed_interaction_channel(interaction):
+        return
+
+    resolved_status = normalize_visit_status(_unwrap_choice(status))
+    updated = await asyncio.to_thread(mark_restaurant_visit_status, restaurant_id, resolved_status)
+    if not updated:
+        await interaction.response.send_message(
+            f"找不到 ID {restaurant_id} 的餐廳。",
+            ephemeral=True,
+        )
+        return
+
+    status_label = VISIT_STATUS_LABELS.get(updated.visit_status, updated.visit_status)
+    await interaction.response.send_message(
+        f"已將 ID {updated.id}: **{updated.name}** 更新為「{status_label}」。",
+        embed=restaurant_embed(updated),
         ephemeral=False,
     )
 
@@ -3053,6 +3613,153 @@ async def backup_db(interaction: discord.Interaction) -> None:
         backup_path.unlink(missing_ok=True)
 
 
+@client.tree.command(name="patrol_tabelog", description="低頻巡檢食べログ營業狀態並補齊座標與營業時間")
+@app_commands.describe(limit="這次最多巡檢幾間，預設 5，範圍 1–15")
+async def patrol_tabelog(interaction: discord.Interaction, limit: int = 5) -> None:
+    """低頻巡檢食べログ頁面，偵測閉店/移転/掲載保留並順便補齊座標。"""
+
+    if hasattr(interaction, "channel") and await reject_disallowed_interaction_channel(interaction):
+        return
+
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    summary = await asyncio.to_thread(patrol_tabelog_data, limit)
+    await interaction.followup.send(
+        trim_discord_message(format_patrol_tabelog_summary(summary)),
+        ephemeral=True,
+    )
+
+
+def patrol_tabelog_data(limit: int = 5) -> dict[str, object]:
+    """Check Tabelog shop status and backfill missing coordinates and structured hours."""
+
+    safe_limit = min(max(int(limit), 1), 15)
+    shops = db.restaurants_for_tabelog_patrol(limit=safe_limit)
+    summary: dict[str, object] = {
+        "checked": len(shops),
+        "changed": 0,
+        "closed": [],
+        "relocated": [],
+        "paused": [],
+        "coords_updated": [],
+    }
+    closed_list: list[dict[str, object]] = summary["closed"]  # type: ignore[assignment]
+    relocated_list: list[dict[str, object]] = summary["relocated"]  # type: ignore[assignment]
+    paused_list: list[dict[str, object]] = summary["paused"]  # type: ignore[assignment]
+    coords_updated_list: list[dict[str, object]] = summary["coords_updated"]  # type: ignore[assignment]
+
+    for shop in shops:
+        result = check_tabelog_status(shop.tabelog_url)
+        previous_status = getattr(shop, "tabelog_status", "open") or "open"
+        next_status = previous_status if result.status == "unknown" else result.status
+        status_changed = next_status != previous_status
+        if status_changed:
+            summary["changed"] = int(summary["changed"]) + 1  # type: ignore[arg-type]
+
+        lat_arg: float | None | object = DB_UNSET
+        lng_arg: float | None | object = DB_UNSET
+        if shop.latitude is None or shop.longitude is None:
+            coords = extract_coordinates_from_google_maps_url(shop.google_maps_url)
+            if coords is None and shop.tabelog_url:
+                coords = fetch_tabelog_coordinates(shop.tabelog_url)
+            if coords is not None:
+                lat_arg, lng_arg = coords
+                coords_updated_list.append(
+                    {
+                        "id": shop.id,
+                        "name": shop.name,
+                        "latitude": coords[0],
+                        "longitude": coords[1],
+                    }
+                )
+
+        hours_json_arg: str | None | object = DB_UNSET
+        if not shop.business_hours_json and shop.business_hours_text:
+            serialized = serialize_business_hours(shop.business_hours_text)
+            if serialized:
+                hours_json_arg = serialized
+
+        checked_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        db.update_restaurant(
+            restaurant_id=shop.id,
+            name=shop.name,
+            category=shop.category,
+            area=shop.area,
+            tabelog_url=shop.tabelog_url,
+            google_maps_url=shop.google_maps_url,
+            comments=None,
+            keywords=shop.keywords,
+            recommended_by=shop.recommended_by,
+            image_url=shop.image_url,
+            business_hours_text=shop.business_hours_text,
+            business_hours_updated_at=shop.business_hours_updated_at,
+            visit_status=DB_UNSET,
+            latitude=lat_arg,
+            longitude=lng_arg,
+            business_hours_json=hours_json_arg,
+            tabelog_status=next_status,
+            tabelog_status_checked_at=checked_at,
+        )
+
+        item = {
+            "id": shop.id,
+            "name": shop.name,
+            "area": shop.area,
+            "tabelog_url": shop.tabelog_url,
+            "previous_status": previous_status,
+            "status": next_status,
+            "changed": status_changed,
+            "badge_text": result.badge_text,
+        }
+        if result.relocated_url:
+            item["relocated_url"] = result.relocated_url
+        if result.status == "closed":
+            closed_list.append(item)
+        elif result.status == "relocated":
+            relocated_list.append(item)
+        elif result.status == "paused":
+            paused_list.append(item)
+
+    return summary
+
+
+def format_patrol_tabelog_summary(summary: dict[str, object]) -> str:
+    """Format Tabelog patrol results for Discord."""
+
+    checked = int(summary.get("checked", 0) or 0)
+    if checked == 0:
+        return "目前沒有含食べログ網址的餐廳可供巡檢。"
+
+    changed = int(summary.get("changed", 0) or 0)
+    closed = summary.get("closed") or []
+    relocated = summary.get("relocated") or []
+    paused = summary.get("paused") or []
+    coords_updated = summary.get("coords_updated") or []
+
+    lines = [
+        f"食べログ巡檢完成：共檢查 {checked} 間（狀態變動 {changed} 間）。",
+        f"【閉店】：{len(closed)} 間｜【移転】：{len(relocated)} 間｜【掲載保留】：{len(paused)} 間｜補齊座標：{len(coords_updated)} 間",
+    ]
+    if closed:
+        lines.append("\n【閉店】")
+        for item in closed[:10]:
+            lines.append(f"- ID {item['id']}: {item['name']}")
+    if relocated:
+        lines.append("\n【移転】")
+        for item in relocated[:10]:
+            relocated_url = item.get("relocated_url")
+            suffix = f" -> {relocated_url}" if relocated_url else ""
+            lines.append(f"- ID {item['id']}: {item['name']}{suffix}")
+    if paused:
+        lines.append("\n【掲載保留】")
+        for item in paused[:10]:
+            lines.append(f"- ID {item['id']}: {item['name']}")
+    if coords_updated:
+        lines.append("\n補齊座標：")
+        for item in coords_updated[:10]:
+            lines.append(f"- ID {item['id']}: {item['name']} ({item['latitude']}, {item['longitude']})")
+    return "\n".join(lines)
+
+
 @client.tree.command(name="enrich_prices", description="從食べログ補抓既有餐廳的價格")
 @app_commands.describe(limit="這次最多補幾間，建議 5。最大 20")
 async def enrich_prices(interaction: discord.Interaction, limit: int = 5) -> None:
@@ -3262,15 +3969,35 @@ def create_database_backup() -> Path:
 def restaurant_embed(restaurant: Restaurant) -> discord.Embed:
     """把 Restaurant 轉成 Discord embed 卡片。"""
 
+    badges = format_restaurant_status_tags(restaurant)
+    title = f"{restaurant.name} {badges}" if badges else restaurant.name
+    tabelog_status = getattr(restaurant, "tabelog_status", "open") or "open"
+    color = discord.Color.green()
+    if tabelog_status == "closed":
+        color = discord.Color.red()
+    elif tabelog_status in {"relocated", "paused"}:
+        color = discord.Color.orange()
     embed = discord.Embed(
-        title=restaurant.name,
+        title=title,
         description=restaurant.comments,
-        color=discord.Color.green(),
+        color=color,
     )
     embed.add_field(name="ID", value=str(restaurant.id), inline=True)
     embed.add_field(name="分類", value=restaurant.category, inline=True)
     if restaurant.area:
         embed.add_field(name="地區", value=restaurant.area, inline=True)
+    visit_status = getattr(restaurant, "visit_status", "wishlist") or "wishlist"
+    embed.add_field(
+        name="造訪狀態",
+        value=VISIT_STATUS_LABELS.get(visit_status, visit_status),
+        inline=True,
+    )
+    if tabelog_status in TABELOG_STATUS_BADGES:
+        embed.add_field(
+            name="營業狀態",
+            value=TABELOG_STATUS_BADGES[tabelog_status],
+            inline=True,
+        )
     if restaurant.recommended_by:
         embed.add_field(name="推薦者", value=restaurant.recommended_by, inline=True)
     if restaurant.tabelog_url:
@@ -3329,7 +4056,7 @@ def resolve_restaurant(value: str) -> Restaurant | str:
     if len(matches) == 1:
         return matches[0]
 
-    choices = "\n".join(f"ID {r.id}: {r.name}（{r.category} {r.area or ''}）" for r in matches[:10])
+    choices = "\n".join(format_restaurant_list_line(r) for r in matches[:10])
     return f"「{text}」找到多筆，請用餐廳 ID 再試一次：\n{choices}"
 
 
