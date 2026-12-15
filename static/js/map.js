@@ -1,43 +1,824 @@
 (() => {
-  const N=Notebook, {$,t,el}=N;
-  let selected=new URLSearchParams(location.search).get('shop');
-  let shops=[], phase='loading', scrolled=false;
-  const embed=$('myMapsFrame').getAttribute('src');
-  if(!embed){$('mapContainer').hidden=true;$('emptyMap').hidden=false;}
-  function mapHelp(){
-    $('mapHelp').replaceChildren();
-    if(embed){
-      $('mapHelp').append(el('p','muted',t('地圖由 Google 載入。若無法顯示，可直接開啟共享地圖；店家位置請用各店的 Google Maps 連結確認。','地図は Google が読み込みます。表示されない場合は共有地図を直接開いてください。お店の場所は各店の Google Maps リンクで確認できます。')),
-        N.link(t('直接開啟共享地圖','共有地図を直接開く'),embed,true));
+  const N = Notebook, {$, t, el} = N;
+  const DEFAULT_CENTER = {lat: 35.6762, lng: 139.6503};
+  const DEFAULT_ZOOM = 12;
+  const MIN_ZOOM = 4;
+  const MAX_ZOOM = 18;
+  const TILE_SIZE = 256;
+  const MAX_LAT = 85.05112878;
+
+  const state = {
+    shops: [],
+    areas: [],
+    categories: [],
+    phase: 'loading',
+    selected: new URLSearchParams(location.search).get('shop'),
+    scrolled: false,
+    geoStatus: {kind: 'idle'},
+  };
+  const view = {
+    centerLat: DEFAULT_CENTER.lat,
+    centerLng: DEFAULT_CENTER.lng,
+    zoom: DEFAULT_ZOOM,
+    userLocation: null,
+    initialized: false,
+  };
+  const tileCache = new Map();
+  let drag = null;
+  let lastFiltered = [];
+
+  const frameEl = $('myMapsFrame');
+  const embed = (frameEl && frameEl.getAttribute('src') || '').trim();
+  const drawerEl = $('sharedMapDrawer');
+  const helpEl = $('mapHelp');
+
+  function validCoord(lat, lng) {
+    return typeof lat === 'number' && typeof lng === 'number'
+      && Number.isFinite(lat) && Number.isFinite(lng)
+      && lat >= -MAX_LAT && lat <= MAX_LAT
+      && lng >= -180 && lng <= 180;
+  }
+
+  function parseCoordsFromUrl(url) {
+    if (typeof url !== 'string' || !url.trim()) return null;
+    const raw = url.trim();
+    const pinMatch = raw.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+    if (pinMatch) {
+      const lat = Number(pinMatch[1]), lng = Number(pinMatch[2]);
+      if (validCoord(lat, lng)) return {lat, lng, source: 'url'};
+    }
+    const atMatch = raw.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+    if (atMatch) {
+      const lat = Number(atMatch[1]), lng = Number(atMatch[2]);
+      if (validCoord(lat, lng)) return {lat, lng, source: 'url'};
+    }
+    try {
+      const parsed = new URL(raw);
+      for (const key of ['q', 'query', 'll', 'center']) {
+        const value = parsed.searchParams.get(key);
+        if (!value) continue;
+        const match = value.match(/^(?:loc:)?\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*$/);
+        if (match) {
+          const lat = Number(match[1]), lng = Number(match[2]);
+          if (validCoord(lat, lng)) return {lat, lng, source: 'url'};
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function resolveCoords(shop) {
+    if (validCoord(shop.latitude, shop.longitude)) {
+      return {lat: shop.latitude, lng: shop.longitude, source: 'field'};
+    }
+    return parseCoordsFromUrl(shop.google_maps_url);
+  }
+
+  function clampLat(lat) { return Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)); }
+  function wrapLng(lng) { return ((((lng + 180) % 360) + 360) % 360) - 180; }
+  function clampZoom(zoom) { return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoom))); }
+
+  function latLngToWorld(lat, lng, zoom) {
+    const scale = TILE_SIZE * Math.pow(2, zoom);
+    const rad = clampLat(lat) * Math.PI / 180;
+    const x = ((lng + 180) / 360) * scale;
+    const y = (0.5 - Math.log((1 + Math.sin(rad)) / (1 - Math.sin(rad))) / (4 * Math.PI)) * scale;
+    return {x, y};
+  }
+
+  function worldToLatLng(x, y, zoom) {
+    const scale = TILE_SIZE * Math.pow(2, zoom);
+    const lng = wrapLng((x / scale) * 360 - 180);
+    const n = Math.PI - (2 * Math.PI * y) / scale;
+    const lat = clampLat((180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))));
+    return {lat, lng};
+  }
+
+  function viewportSize() {
+    const box = $('interactiveMap');
+    return {
+      width: box && box.clientWidth > 0 ? box.clientWidth : 640,
+      height: box && box.clientHeight > 0 ? box.clientHeight : 440,
+    };
+  }
+
+  function projectPin(lat, lng) {
+    const {width, height} = viewportSize();
+    const center = latLngToWorld(view.centerLat, view.centerLng, view.zoom);
+    const point = latLngToWorld(lat, lng, view.zoom);
+    return {
+      x: (point.x - center.x) + width / 2,
+      y: (point.y - center.y) + height / 2,
+    };
+  }
+
+  function haversineKm(lat1, lng1, lat2, lng2) {
+    const toRad = deg => deg * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a = Math.sin(dLat / 2) ** 2
+      + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 2 * 6371 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function formatDistance(km) {
+    if (!Number.isFinite(km)) return '';
+    return `${km < 100 ? km.toFixed(1) : Math.round(km)} km`;
+  }
+
+  function visitStatusOf(shop) {
+    return shop.visit_status === 'visited' ? 'visited' : 'wishlist';
+  }
+
+  function visitBadge(shop) {
+    const visited = visitStatusOf(shop) === 'visited';
+    return el('span', `map-badge ${visited ? 'is-visited' : 'is-wishlist'}`,
+      visited ? t('已吃過', '訪問済') : t('想去', '行きたい'));
+  }
+
+  function tabelogStatusBadge(shop) {
+    const raw = shop.tabelog_status;
+    if (!raw || raw === 'open') return null;
+    if (raw === 'closed') return el('span', 'map-badge is-closed', t('已歇業', '閉店'));
+    if (raw === 'moved') return el('span', 'map-badge is-warn', t('已搬遷', '移転'));
+    if (raw === 'temporarily_closed') return el('span', 'map-badge is-warn', t('暫停營業', '休業中'));
+    return el('span', 'map-badge is-warn', raw);
+  }
+
+  function budgetSummary(shop) {
+    if (!shop.lunch_budget_text && !shop.dinner_budget_text) {
+      return t('預算未記錄', '予算の記録なし');
+    }
+    const lunch = `${t('午餐', 'ランチ')} ${shop.lunch_budget_text || t('未記錄', '記録なし')}`;
+    const dinner = `${t('晚餐', 'ディナー')} ${shop.dinner_budget_text || t('未記錄', '記録なし')}`;
+    return `${lunch} · ${dinner}`;
+  }
+
+  function renderSharedDrawer() {
+    if (!drawerEl || !helpEl) return;
+    helpEl.replaceChildren();
+    if (!embed) {
+      drawerEl.hidden = true;
+      helpEl.hidden = true;
+      return;
+    }
+    drawerEl.hidden = false;
+    helpEl.hidden = false;
+    helpEl.append(
+      el('p', 'muted', t(
+        '此共享地圖由 Google 載入，作為次要參考檢視；若無法顯示可直接開啟。',
+        'この共有地図は Google が読み込む補助表示です。表示されない場合は直接開いてください。'
+      )),
+      N.link(t('直接開啟共享地圖', '共有地図を直接開く'), embed, true)
+    );
+  }
+
+  function renderControlLabels() {
+    $('zoomIn').setAttribute('aria-label', t('放大地圖', '地図を拡大'));
+    $('zoomIn').title = t('放大地圖', '地図を拡大');
+    $('zoomOut').setAttribute('aria-label', t('縮小地圖', '地図を縮小'));
+    $('zoomOut').title = t('縮小地圖', '地図を縮小');
+    $('interactiveMap').setAttribute('aria-label', t('互動食事地圖', 'インタラクティブ食事マップ'));
+    $('nearMe').setAttribute('aria-pressed', String(Boolean(view.userLocation)));
+  }
+
+  function renderAttribution() {
+    const node = $('mapAttribution');
+    node.replaceChildren(
+      N.link('© OpenStreetMap', 'https://www.openstreetmap.org/copyright', true)
+    );
+  }
+
+  function renderFilters() {
+    N.fillSelect($('mapArea'), t('全部地區', 'すべてのエリア'), state.areas);
+    N.fillSelect($('mapCategory'), t('全部分類', 'すべてのジャンル'), state.categories);
+    const visitSelect = $('mapVisitStatus');
+    const current = visitSelect.value;
+    const options = [
+      ['', t('全部狀態', 'すべて')],
+      ['wishlist', t('想去', '行きたい')],
+      ['visited', t('已吃過', '訪問済')],
+    ];
+    visitSelect.replaceChildren(...options.map(([value, label]) => {
+      const opt = el('option', '', label);
+      opt.value = value;
+      return opt;
+    }));
+    if (options.some(([value]) => value === current)) visitSelect.value = current;
+  }
+
+  function computeFiltered() {
+    const query = $('mapKeyword').value.trim().toLocaleLowerCase();
+    const area = $('mapArea').value;
+    const category = $('mapCategory').value;
+    const visit = $('mapVisitStatus').value;
+
+    const entries = state.shops.filter(shop => {
+      if (area && (shop.area || '') !== area) return false;
+      if (category && (shop.category || '') !== category) return false;
+      if (visit && visitStatusOf(shop) !== visit) return false;
+      if (query) {
+        const haystack = [
+          shop.name, shop.area, shop.category,
+          ...(shop.tags || shop.keywords || []),
+        ].filter(Boolean).join(' ').toLocaleLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+      return true;
+    }).map(shop => {
+      const coords = resolveCoords(shop);
+      const distanceKm = (coords && view.userLocation)
+        ? haversineKm(view.userLocation.lat, view.userLocation.lng, coords.lat, coords.lng)
+        : null;
+      return {shop, coords, distanceKm};
+    });
+
+    if (view.userLocation) {
+      entries.sort((a, b) => {
+        if (a.distanceKm != null && b.distanceKm != null) return a.distanceKm - b.distanceKm || a.shop.id - b.shop.id;
+        if (a.distanceKm != null) return -1;
+        if (b.distanceKm != null) return 1;
+        return a.shop.id - b.shop.id;
+      });
+    } else {
+      entries.sort((a, b) => a.shop.id - b.shop.id);
+    }
+    return entries;
+  }
+
+  function fitPins(entries) {
+    const pinned = entries.filter(item => item.coords);
+    if (!pinned.length) {
+      view.centerLat = DEFAULT_CENTER.lat;
+      view.centerLng = DEFAULT_CENTER.lng;
+      view.zoom = DEFAULT_ZOOM;
+      return;
+    }
+    if (pinned.length === 1) {
+      view.centerLat = pinned[0].coords.lat;
+      view.centerLng = pinned[0].coords.lng;
+      view.zoom = 15;
+      return;
+    }
+    let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+    pinned.forEach(({coords}) => {
+      if (coords.lat < minLat) minLat = coords.lat;
+      if (coords.lat > maxLat) maxLat = coords.lat;
+      if (coords.lng < minLng) minLng = coords.lng;
+      if (coords.lng > maxLng) maxLng = coords.lng;
+    });
+    view.centerLat = (minLat + maxLat) / 2;
+    view.centerLng = (minLng + maxLng) / 2;
+    const {width, height} = viewportSize();
+    const usableW = Math.max(120, width - 96);
+    const usableH = Math.max(120, height - 96);
+    let chosenZoom = MIN_ZOOM;
+    for (let z = 16; z >= MIN_ZOOM; z--) {
+      const nw = latLngToWorld(maxLat, minLng, z);
+      const se = latLngToWorld(minLat, maxLng, z);
+      if (Math.abs(se.x - nw.x) <= usableW && Math.abs(se.y - nw.y) <= usableH) {
+        chosenZoom = z;
+        break;
+      }
+    }
+    view.zoom = chosenZoom;
+  }
+
+  function initializeView(entries) {
+    if (view.initialized) return;
+    view.initialized = true;
+    if (state.selected) {
+      const picked = entries.find(item => String(item.shop.id) === state.selected);
+      if (picked && picked.coords) {
+        view.centerLat = picked.coords.lat;
+        view.centerLng = picked.coords.lng;
+        view.zoom = 15;
+        return;
+      }
+    }
+    fitPins(entries);
+  }
+
+  function renderNotice(entries) {
+    const node = $('mapNotice');
+    const geo = state.geoStatus;
+    if (geo.kind === 'locating') {
+      node.textContent = t('正在取得目前位置…', '現在地を取得しています…');
+      return;
+    }
+    if (geo.kind === 'unsupported') {
+      node.textContent = t('此瀏覽器不支援定位功能。', 'このブラウザでは位置情報を利用できません。');
+      return;
+    }
+    if (geo.kind === 'denied') {
+      node.textContent = t('未授權定位權限，無法依距離排序。', '位置情報の許可がないため距離順に並べ替えできません。');
+      return;
+    }
+    if (geo.kind === 'timeout') {
+      node.textContent = t('定位逾時，請稍後再試。', '位置情報の取得がタイムアウトしました。もう一度お試しください。');
+      return;
+    }
+    if (geo.kind === 'unavailable') {
+      node.textContent = t('目前無法取得位置資訊。', '現在地を取得できませんでした。');
+      return;
+    }
+    if (geo.kind === 'ready') {
+      node.textContent = t(
+        `已依距離排序 · 最近：${geo.nearestName}（${formatDistance(geo.distanceKm)}）`,
+        `近い順に並べ替え済 · 最寄り：${geo.nearestName}（${formatDistance(geo.distanceKm)}）`
+      );
+      return;
+    }
+    if (geo.kind === 'readyNoPins') {
+      node.textContent = t('已取得目前位置，但目前篩選清單尚無座標店家。', '現在地を取得しましたが、座標付きの該当店舗がありません。');
+      return;
+    }
+    const pinnedCount = entries.filter(item => item.coords).length;
+    if (state.phase === 'ready') {
+      node.textContent = pinnedCount
+        ? t(`地圖顯示 ${pinnedCount} / ${entries.length} 間具座標店家`, `座標付き ${pinnedCount} / ${entries.length} 件を地図に表示`)
+        : t('目前篩選店家皆尚未設定座標；仍可從索引開啟 Google Maps。', '該当店舗は座標未設定です。索引から Google Maps を開けます。');
+    } else {
+      node.textContent = '';
     }
   }
-  function choose(id){
-    selected=String(id);scrolled=true;const url=new URL(location.href);url.searchParams.set('shop',selected);history.replaceState(null,'',url);render();
-    $('selectedShop').focus();$('selectedShop').scrollIntoView({block:'nearest'});
+
+  function renderTiles() {
+    const tilesEl = $('mapTiles');
+    const {width, height} = viewportSize();
+    const z = clampZoom(view.zoom);
+    const center = latLngToWorld(view.centerLat, view.centerLng, z);
+    const left = center.x - width / 2;
+    const top = center.y - height / 2;
+    const minTx = Math.floor(left / TILE_SIZE);
+    const maxTx = Math.floor((left + width) / TILE_SIZE);
+    const minTy = Math.floor(top / TILE_SIZE);
+    const maxTy = Math.floor((top + height) / TILE_SIZE);
+    const count = Math.pow(2, z);
+    const visible = [];
+
+    for (let tx = minTx; tx <= maxTx && visible.length < 64; tx++) {
+      const wrappedX = ((tx % count) + count) % count;
+      for (let ty = minTy; ty <= maxTy && visible.length < 64; ty++) {
+        if (ty < 0 || ty >= count) continue;
+        const key = `${z}/${wrappedX}/${ty}`;
+        let cached = tileCache.get(key);
+        if (!cached) {
+          const img = el('img', 'map-tile');
+          img.src = `https://tile.openstreetmap.org/${z}/${wrappedX}/${ty}.png`;
+          img.alt = '';
+          img.width = TILE_SIZE;
+          img.height = TILE_SIZE;
+          img.draggable = false;
+          cached = {img, failed: false};
+          img.addEventListener('error', () => {
+            cached.failed = true;
+            img.hidden = true;
+          });
+          tileCache.set(key, cached);
+          if (tileCache.size > 160) {
+            const oldestKey = tileCache.keys().next().value;
+            tileCache.delete(oldestKey);
+          }
+        }
+        if (cached.failed) continue;
+        if (cached.img.style) {
+          cached.img.style.left = `${Math.round(tx * TILE_SIZE - left)}px`;
+          cached.img.style.top = `${Math.round(ty * TILE_SIZE - top)}px`;
+        }
+        visible.push(cached.img);
+      }
+    }
+    tilesEl.replaceChildren(...visible);
   }
-  function render(){
-    mapHelp();$('mapList').replaceChildren();$('selectedShop').replaceChildren();$('selectedShop').hidden=true;
-    if(phase==='loading')return N.status($('mapState'),t('讀取店家索引…','お店の索引を読み込み中…'));
-    if(phase==='error')return N.status($('mapState'),t('清單讀取失敗，請重試。','リストを読み込めませんでした。'),load);
-    const query=$('mapKeyword').value.trim().toLocaleLowerCase();
-    const matches=shops.filter(shop=>[shop.name,shop.area,shop.category].join(' ').toLocaleLowerCase().includes(query));
-    N.status($('mapState'),matches.length?t(`共 ${matches.length} 間店`,`${matches.length} 件のお店`):t('沒有符合的店家，請修改搜尋。','該当するお店はありません。検索条件を変更してください。'));
-    if(!matches.length){const clear=el('button','',t('清除搜尋','検索をクリア'));clear.type='button';clear.addEventListener('click',()=>{$('mapKeyword').value='';render();$('mapKeyword').focus();});$('mapState').append(clear);}
-    let current;
-    matches.forEach(shop=>{
-      const entry=el('div','map-entry');
-      const row=el('a','map-row');row.href=`/?shop=${shop.id}`;row.append(el('strong','',shop.name),el('span','meta',[shop.area,shop.category].filter(Boolean).join(' · ')));
-      const button=el('button','map-select',t('選取','選択'));button.type='button';button.setAttribute('aria-label',t(`選取 ${shop.name}`,`${shop.name} を選択`));button.setAttribute('aria-pressed',String(String(shop.id)===selected));button.addEventListener('click',()=>choose(shop.id));
-      if(String(shop.id)===selected){row.setAttribute('aria-current','true');row.append(el('span','meta',t('已選取 · 查看筆記','選択中 · ノートを見る')));current=entry;}
-      entry.append(row,button);$('mapList').append(entry);
+
+  function renderPins(entries) {
+    const pinsEl = $('mapPins');
+    const nodes = [];
+    if (view.userLocation) {
+      const userPos = projectPin(view.userLocation.lat, view.userLocation.lng);
+      const userPin = el('div', 'user-pin');
+      userPin.id = 'userPin';
+      userPin.setAttribute('role', 'img');
+      userPin.setAttribute('aria-label', t('目前位置', '現在地'));
+      if (userPin.style) {
+        userPin.style.left = `${Math.round(userPos.x)}px`;
+        userPin.style.top = `${Math.round(userPos.y)}px`;
+      }
+      nodes.push(userPin);
+    }
+
+    entries.forEach(({shop, coords, distanceKm}) => {
+      if (!coords) return;
+      const pos = projectPin(coords.lat, coords.lng);
+      const isSelected = String(shop.id) === state.selected;
+      const visited = visitStatusOf(shop) === 'visited';
+      const closed = shop.tabelog_status === 'closed';
+      const classes = ['map-pin'];
+      if (visited) classes.push('is-visited');
+      if (closed) classes.push('is-closed');
+      if (isSelected) classes.push('is-selected');
+
+      const pin = el('button', classes.join(' '));
+      pin.type = 'button';
+      pin.dataset.shopId = String(shop.id);
+      pin.setAttribute('data-shop-id', String(shop.id));
+      pin.setAttribute('aria-pressed', String(isSelected));
+      const labelParts = [
+        shop.name,
+        [shop.area, shop.category].filter(Boolean).join(' · '),
+        visited ? t('已吃過', '訪問済') : t('想去', '行きたい'),
+        distanceKm != null ? formatDistance(distanceKm) : '',
+      ].filter(Boolean);
+      pin.setAttribute('aria-label', labelParts.join(' · '));
+      pin.title = shop.name;
+      if (pin.style) {
+        pin.style.left = `${Math.round(pos.x)}px`;
+        pin.style.top = `${Math.round(pos.y)}px`;
+      }
+      const mark = closed ? '閉' : (visited ? '済' : '食');
+      const stamp = el('span', 'map-pin-stamp', mark);
+      stamp.setAttribute('aria-hidden', 'true');
+      pin.append(stamp, el('span', 'map-pin-label', shop.name));
+      pin.addEventListener('click', event => {
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+        choose(shop.id, {pan: false, focusCard: true, scrollList: true});
+      });
+      nodes.push(pin);
     });
-    const shop=shops.find(item=>String(item.id)===selected);
-    if(shop){
-      $('selectedShop').hidden=false;$('selectedShop').append(el('p','meta',t('已選取的店家','選択中のお店')),el('h3','',shop.name));
-      const actions=el('div','actions');actions.append(N.link(t('在 Google Maps 開啟','Google Maps で開く'),N.mapsUrl(shop),true),N.link(t('筆記／詳情','ノート／詳細'),`/?shop=${shop.id}`));$('selectedShop').append(actions);
-    }else if(selected){$('selectedShop').hidden=false;$('selectedShop').append(el('p','',t('這間店已不在清單中，請從索引選擇其他店家。','このお店はリストにありません。索引から別のお店を選んでください。')));}
-    if(current&&!scrolled){requestAnimationFrame(()=>current.scrollIntoView({block:'nearest'}));scrolled=true;}
+
+    pinsEl.replaceChildren(...nodes);
   }
-  async function load(){phase='loading';render();try{shops=(await N.request('/api/restaurants')).restaurants.sort((a,b)=>a.id-b.id);phase='ready';}catch{phase='error';}render();}
-  $('mapKeyword').addEventListener('input',N.debounce(render));document.addEventListener('languagechange',render);load();
+
+  function syncViewportData() {
+    const mapEl = $('interactiveMap');
+    mapEl.dataset.centerLat = view.centerLat.toFixed(5);
+    mapEl.dataset.centerLng = view.centerLng.toFixed(5);
+    mapEl.dataset.zoom = String(view.zoom);
+  }
+
+  function renderMapViewport(entries = lastFiltered) {
+    syncViewportData();
+    renderTiles();
+    renderPins(entries);
+    $('zoomIn').disabled = view.zoom >= MAX_ZOOM;
+    $('zoomOut').disabled = view.zoom <= MIN_ZOOM;
+  }
+
+  function renderSelected(entries) {
+    const panel = $('selectedShop');
+    panel.replaceChildren();
+    panel.hidden = true;
+    if (!state.selected) return;
+
+    const entry = entries.find(item => String(item.shop.id) === state.selected)
+      || (() => {
+        const shop = state.shops.find(item => String(item.id) === state.selected);
+        if (!shop) return null;
+        const coords = resolveCoords(shop);
+        const distanceKm = (coords && view.userLocation)
+          ? haversineKm(view.userLocation.lat, view.userLocation.lng, coords.lat, coords.lng)
+          : null;
+        return {shop, coords, distanceKm};
+      })();
+
+    panel.hidden = false;
+    if (!entry) {
+      panel.append(el('p', '', t(
+        '這間店已不在清單中，請從索引選擇其他店家。',
+        'このお店はリストにありません。索引から別のお店を選んでください。'
+      )));
+      return;
+    }
+
+    const {shop, coords, distanceKm} = entry;
+    const head = el('div', 'selected-shop-head');
+    head.append(el('span', 'meta', t('已選取的店家', '選択中のお店')), visitBadge(shop));
+    const statusBadge = tabelogStatusBadge(shop);
+    if (statusBadge) head.append(statusBadge);
+    if (distanceKm != null) head.append(el('span', 'map-badge is-distance', formatDistance(distanceKm)));
+
+    panel.append(head, el('h3', '', shop.name));
+
+    const metaText = [shop.area, shop.category].filter(Boolean).join(' · ');
+    if (metaText) panel.append(el('p', 'meta selected-shop-meta', metaText));
+
+    panel.append(el('p', 'meta selected-shop-budget price', budgetSummary(shop)));
+
+    if (coords) {
+      panel.append(el('p', 'meta selected-shop-coords',
+        `${t('座標', '座標')} ${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}`));
+    } else {
+      panel.append(el('p', 'meta selected-shop-coords', t(
+        '尚未設定座標，無法在地圖上顯示標記，可直接從 Google Maps 搜尋位置。',
+        '座標が未設定のため地図上にピンを表示できません。Google Maps で場所を検索できます。'
+      )));
+    }
+
+    const actions = el('div', 'actions');
+    actions.append(N.link(t('在 Google Maps 開啟', 'Google Maps で開く'), N.mapsUrl(shop), true));
+    if (N.safeUrl(shop.tabelog_url)) {
+      actions.append(N.link('食べログ', N.safeUrl(shop.tabelog_url), true));
+    }
+    actions.append(N.link(t('筆記／詳情', 'ノート／詳細'), `/?shop=${shop.id}`));
+    panel.append(actions);
+  }
+
+  function renderList(entries) {
+    const listEl = $('mapList');
+    listEl.replaceChildren();
+    N.status($('mapState'), entries.length
+      ? t(`共 ${entries.length} 間店`, `${entries.length} 件のお店`)
+      : t('沒有符合的店家，請修改搜尋或篩選條件。', '該当するお店はありません。検索条件を変更してください。'));
+
+    if (!entries.length) {
+      const clear = el('button', '', t('清除篩選', '絞り込みをクリア'));
+      clear.type = 'button';
+      clear.addEventListener('click', () => {
+        $('mapKeyword').value = '';
+        $('mapArea').value = '';
+        $('mapCategory').value = '';
+        $('mapVisitStatus').value = '';
+        render();
+        $('mapKeyword').focus();
+      });
+      $('mapState').append(clear);
+      return null;
+    }
+
+    let currentEntry = null;
+    entries.forEach(({shop, coords, distanceKm}) => {
+      const isSelected = String(shop.id) === state.selected;
+      const entryEl = el('div', 'map-entry');
+      entryEl.dataset.shopId = String(shop.id);
+
+      const row = el('a', 'map-row');
+      row.href = `/?shop=${shop.id}`;
+      row.append(
+        el('strong', '', shop.name),
+        el('span', 'meta', [shop.area, shop.category].filter(Boolean).join(' · '))
+      );
+
+      const badges = el('span', 'map-badges');
+      badges.append(visitBadge(shop));
+      const statusBadge = tabelogStatusBadge(shop);
+      if (statusBadge) badges.append(statusBadge);
+      if (distanceKm != null) badges.append(el('span', 'map-badge is-distance', formatDistance(distanceKm)));
+      if (!coords) badges.append(el('span', 'map-badge is-muted', t('尚未設定座標', '座標未設定')));
+      row.append(badges);
+
+      if (isSelected) {
+        row.setAttribute('aria-current', 'true');
+        row.append(el('span', 'meta', t('已選取 · 查看筆記', '選択中 · ノートを見る')));
+        currentEntry = entryEl;
+      }
+
+      const button = el('button', 'map-select', t('選取', '選択'));
+      button.type = 'button';
+      button.setAttribute('aria-label', t(`選取 ${shop.name}`, `${shop.name} を選択`));
+      button.setAttribute('aria-pressed', String(isSelected));
+      button.addEventListener('click', () => choose(shop.id, {pan: true, focusCard: true, scrollList: false}));
+
+      entryEl.append(row, button);
+      listEl.append(entryEl);
+    });
+    return currentEntry;
+  }
+
+  function updateUrlShop(id) {
+    const url = new URL(location.href);
+    url.searchParams.set('shop', String(id));
+    history.replaceState(null, '', url);
+  }
+
+  function choose(id, {pan = true, focusCard = true, scrollList = false} = {}) {
+    state.selected = String(id);
+    state.scrolled = !scrollList;
+    updateUrlShop(state.selected);
+    if (pan) {
+      const shop = state.shops.find(item => String(item.id) === state.selected);
+      const coords = shop ? resolveCoords(shop) : null;
+      if (coords) {
+        view.centerLat = coords.lat;
+        view.centerLng = coords.lng;
+        view.zoom = Math.max(view.zoom, 15);
+      }
+    }
+    const current = render();
+    if (scrollList && current && typeof current.scrollIntoView === 'function') {
+      current.scrollIntoView({block: 'nearest'});
+      state.scrolled = true;
+    }
+    if (focusCard) {
+      $('selectedShop').focus();
+      if (typeof $('selectedShop').scrollIntoView === 'function') {
+        $('selectedShop').scrollIntoView({block: 'nearest'});
+      }
+    }
+  }
+
+  function render() {
+    renderSharedDrawer();
+    renderControlLabels();
+    renderAttribution();
+    renderFilters();
+
+    if (state.phase === 'loading') {
+      $('mapList').replaceChildren();
+      $('selectedShop').replaceChildren();
+      $('selectedShop').hidden = true;
+      N.status($('mapState'), t('讀取店家索引…', 'お店の索引を読み込み中…'));
+      renderNotice([]);
+      renderMapViewport([]);
+      return null;
+    }
+    if (state.phase === 'error') {
+      $('mapList').replaceChildren();
+      $('selectedShop').replaceChildren();
+      $('selectedShop').hidden = true;
+      N.status($('mapState'), t('清單讀取失敗，請重試。', 'リストを読み込めませんでした。'), load);
+      renderNotice([]);
+      renderMapViewport([]);
+      return null;
+    }
+
+    const entries = computeFiltered();
+    lastFiltered = entries;
+    initializeView(entries);
+    renderNotice(entries);
+    renderMapViewport(entries);
+    renderSelected(entries);
+    const current = renderList(entries);
+
+    if (current && !state.scrolled) {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => current.scrollIntoView && current.scrollIntoView({block: 'nearest'}));
+      }
+      state.scrolled = true;
+    }
+    return current;
+  }
+
+  function zoomBy(delta) {
+    const next = clampZoom(view.zoom + delta);
+    if (next === view.zoom) return;
+    view.zoom = next;
+    renderMapViewport();
+  }
+
+  function panByPixels(dx, dy) {
+    const center = latLngToWorld(view.centerLat, view.centerLng, view.zoom);
+    const next = worldToLatLng(center.x + dx, center.y + dy, view.zoom);
+    view.centerLat = next.lat;
+    view.centerLng = next.lng;
+    renderMapViewport();
+  }
+
+  function requestNearMe() {
+    const geo = typeof navigator !== 'undefined' ? navigator.geolocation : null;
+    if (!geo || typeof geo.getCurrentPosition !== 'function') {
+      state.geoStatus = {kind: 'unsupported'};
+      render();
+      return;
+    }
+    state.geoStatus = {kind: 'locating'};
+    $('nearMe').disabled = true;
+    renderNotice(lastFiltered);
+
+    geo.getCurrentPosition(
+      position => {
+        $('nearMe').disabled = false;
+        const lat = position?.coords?.latitude;
+        const lng = position?.coords?.longitude;
+        if (!validCoord(lat, lng)) {
+          state.geoStatus = {kind: 'unavailable'};
+          render();
+          return;
+        }
+        view.userLocation = {lat, lng};
+        const filtered = computeFiltered();
+        const nearest = filtered.find(item => item.distanceKm != null);
+        if (nearest) {
+          state.selected = String(nearest.shop.id);
+          state.scrolled = false;
+          updateUrlShop(nearest.shop.id);
+          view.centerLat = nearest.coords.lat;
+          view.centerLng = nearest.coords.lng;
+          view.zoom = Math.max(view.zoom, 14);
+          state.geoStatus = {
+            kind: 'ready',
+            nearestName: nearest.shop.name,
+            distanceKm: nearest.distanceKm,
+          };
+        } else {
+          view.centerLat = lat;
+          view.centerLng = lng;
+          view.zoom = Math.max(view.zoom, 14);
+          state.geoStatus = {kind: 'readyNoPins'};
+        }
+        render();
+        if (nearest) $('selectedShop').focus();
+      },
+      error => {
+        $('nearMe').disabled = false;
+        const code = error && error.code;
+        if (code === 1) state.geoStatus = {kind: 'denied'};
+        else if (code === 3) state.geoStatus = {kind: 'timeout'};
+        else state.geoStatus = {kind: 'unavailable'};
+        render();
+      },
+      {enableHighAccuracy: false, timeout: 10000, maximumAge: 60000}
+    );
+  }
+
+  function bindMapInteractions() {
+    const mapEl = $('interactiveMap');
+    $('zoomIn').addEventListener('click', () => zoomBy(1));
+    $('zoomOut').addEventListener('click', () => zoomBy(-1));
+    $('fitAllPins').addEventListener('click', () => {
+      fitPins(lastFiltered);
+      renderMapViewport();
+    });
+    $('nearMe').addEventListener('click', requestNearMe);
+
+    mapEl.addEventListener('pointerdown', event => {
+      if (event.button && event.button !== 0) return;
+      if (event.target && typeof event.target.closest === 'function' && event.target.closest('.map-pin')) return;
+      drag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        startCenter: latLngToWorld(view.centerLat, view.centerLng, view.zoom),
+      };
+      mapEl.classList.add('is-dragging');
+      if (typeof mapEl.setPointerCapture === 'function' && event.pointerId != null) {
+        try { mapEl.setPointerCapture(event.pointerId); } catch {}
+      }
+    });
+
+    mapEl.addEventListener('pointermove', event => {
+      if (!drag || (drag.pointerId != null && event.pointerId !== drag.pointerId)) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      const next = worldToLatLng(drag.startCenter.x - dx, drag.startCenter.y - dy, view.zoom);
+      view.centerLat = next.lat;
+      view.centerLng = next.lng;
+      renderMapViewport();
+    });
+
+    const endDrag = event => {
+      if (!drag) return;
+      if (typeof mapEl.releasePointerCapture === 'function' && event.pointerId != null) {
+        try { mapEl.releasePointerCapture(event.pointerId); } catch {}
+      }
+      drag = null;
+      mapEl.classList.remove('is-dragging');
+    };
+    mapEl.addEventListener('pointerup', endDrag);
+    mapEl.addEventListener('pointercancel', endDrag);
+
+    mapEl.addEventListener('wheel', event => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      zoomBy(event.deltaY < 0 ? 1 : -1);
+    }, {passive: false});
+
+    mapEl.addEventListener('keydown', event => {
+      const prevent = () => { if (event && typeof event.preventDefault === 'function') event.preventDefault(); };
+      if (event.key === '+' || event.key === '=') { prevent(); zoomBy(1); }
+      else if (event.key === '-' || event.key === '_') { prevent(); zoomBy(-1); }
+      else if (event.key === 'ArrowLeft') { prevent(); panByPixels(-80, 0); }
+      else if (event.key === 'ArrowRight') { prevent(); panByPixels(80, 0); }
+      else if (event.key === 'ArrowUp') { prevent(); panByPixels(0, -80); }
+      else if (event.key === 'ArrowDown') { prevent(); panByPixels(0, 80); }
+    });
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', N.debounce(() => renderMapViewport(), 120));
+    }
+  }
+
+  function uniqueValues(items, key) {
+    return Array.from(new Set(items.map(item => item[key]).filter(Boolean))).sort();
+  }
+
+  async function load() {
+    state.phase = 'loading';
+    render();
+    try {
+      const data = await N.request('/api/restaurants');
+      state.shops = (data.restaurants || []).slice().sort((a, b) => a.id - b.id);
+      state.areas = (data.areas && data.areas.length) ? data.areas : uniqueValues(state.shops, 'area');
+      state.categories = (data.categories && data.categories.length) ? data.categories : uniqueValues(state.shops, 'category');
+      state.phase = 'ready';
+    } catch {
+      state.phase = 'error';
+    }
+    render();
+  }
+
+  $('mapKeyword').addEventListener('input', N.debounce(render));
+  ['mapArea', 'mapCategory', 'mapVisitStatus'].forEach(id => $(id).addEventListener('change', render));
+  document.addEventListener('languagechange', render);
+  bindMapInteractions();
+  load();
 })();

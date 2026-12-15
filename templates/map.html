@@ -24,7 +24,7 @@
 </div>
 </a>
 <nav class="navigation" aria-label="Navigation">
-<a class="nav-link" href="/" >
+<a class="nav-link" href="/">
 <span data-zh="店家" data-ja="お店">店家</span>
 </a>
 <a class="nav-link" href="/map" aria-current="page">
@@ -43,33 +43,86 @@
 </h2>
 </div>
 <p class="map-note muted">
-<span data-zh="共享地圖搭配收藏清單；選取店家後可在 Google Maps 確認位置。" data-ja="共有地図と保存リスト。お店の場所は Google Maps で確認できます。">共享地圖搭配收藏清單；選取店家後可在 Google Maps 確認位置。</span>
+<span data-zh="紙本食事地圖搭配收藏索引；可依地區、分類與造訪狀態篩選，或依目前位置找出最近的店家。" data-ja="食事ノート地図と保存リスト。エリア・ジャンル・訪問状況で絞り込み、現在地から近いお店も探せます。">紙本食事地圖搭配收藏索引；可依地區、分類與造訪狀態篩選，或依目前位置找出最近的店家。</span>
 </p>
 <a class="button-link map-jump" href="#mapIndexTitle">
 <span data-zh="跳至店家索引" data-ja="お店の索引へ">跳至店家索引</span>
 </a>
 <div class="map-layout">
-<section aria-label="Google My Maps">
+<section class="map-stage" aria-label="Interactive Map">
 <div id="selectedShop" class="selected-shop" tabindex="-1" hidden aria-live="polite">
 </div>
 <div id="mapContainer" class="map-frame">
+<div class="map-controls" role="toolbar" aria-label="Map controls">
+<div class="map-zoom-group">
+<button type="button" id="zoomIn" class="map-control" aria-label="放大">
+<span aria-hidden="true">+</span>
+</button>
+<button type="button" id="zoomOut" class="map-control" aria-label="縮小">
+<span aria-hidden="true">−</span>
+</button>
+</div>
+<div class="map-action-group">
+<button type="button" id="fitAllPins" class="map-control">
+<span data-zh="全部標記" data-ja="すべて表示">全部標記</span>
+</button>
+<button type="button" id="nearMe" class="map-control">
+<span data-zh="離我最近" data-ja="現在地から近い順">離我最近</span>
+</button>
+</div>
+</div>
+<div id="interactiveMap" class="interactive-map" tabindex="0" role="region" aria-label="互動食事地圖">
+<div id="mapTiles" class="map-tiles" aria-hidden="true">
+</div>
+<div id="mapPins" class="map-pins">
+</div>
+</div>
+<div class="map-footer-bar">
+<div id="mapNotice" class="map-notice muted" role="status" aria-live="polite">
+</div>
+<div id="mapAttribution" class="map-attribution muted">
+</div>
+</div>
+</div>
+<details id="sharedMapDrawer" class="shared-map-drawer" hidden>
+<summary>
+<span data-zh="Google My Maps 共享地圖" data-ja="Google My Maps 共有地図">Google My Maps 共享地圖</span>
+</summary>
+<div class="shared-map-body">
 <iframe id="myMapsFrame" title="Google My Maps" src="__MY_MAPS_EMBED_URL__" loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen>
 </iframe>
 </div>
 <div id="mapHelp" class="map-help">
 </div>
-<p id="emptyMap" class="state" hidden>
-<span data-zh="共享地圖尚未提供，仍可從店家索引開啟 Google Maps。" data-ja="共有地図は準備中です。お店の索引から Google Maps を開けます。">共享地圖尚未提供，仍可從店家索引開啟 Google Maps。</span>
-</p>
+</details>
 </section>
 <section class="map-index" aria-labelledby="mapIndexTitle">
 <h2 id="mapIndexTitle" tabindex="-1">
 <span data-zh="店家索引" data-ja="お店の索引">店家索引</span>
 </h2>
+<div class="map-filters">
 <label for="mapKeyword">
 <span data-zh="搜尋店家" data-ja="お店を検索">搜尋店家</span>
-<input id="mapKeyword" type="search">
+<input id="mapKeyword" type="search" data-placeholder-zh="店名、地區、分類或關鍵字" data-placeholder-ja="店名・エリア・ジャンル・タグ" placeholder="店名、地區、分類或關鍵字">
 </label>
+<div class="map-filter-grid">
+<label for="mapArea">
+<span data-zh="地區" data-ja="エリア">地區</span>
+<select id="mapArea">
+</select>
+</label>
+<label for="mapCategory">
+<span data-zh="分類" data-ja="ジャンル">分類</span>
+<select id="mapCategory">
+</select>
+</label>
+<label for="mapVisitStatus" class="map-filter-wide">
+<span data-zh="造訪狀態" data-ja="訪問状況">造訪狀態</span>
+<select id="mapVisitStatus">
+</select>
+</label>
+</div>
+</div>
 <div id="mapState" class="status" role="status" aria-live="polite">
 </div>
 <div id="mapList">
