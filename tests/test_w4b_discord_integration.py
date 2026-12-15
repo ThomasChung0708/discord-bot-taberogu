@@ -306,6 +306,186 @@ class DiscordIntegrationTests(unittest.IsolatedAsyncioTestCase):
         embed = next(c.kwargs.get("embed") or c.kwargs["embeds"][0] for c in calls if "embed" in c.kwargs or "embeds" in c.kwargs)
         self.assertTrue(any(f"shop={shop.id}" in str(field.value) for field in embed.fields))
 
+    async def test_natural_dining_mentions_use_recommendation_actions(self):
+        shop = self.shop("麵屋晴空", area="新宿")
+        for text in ("新宿有什麼好吃的？", "預算 1500 內的午餐？", "下雨天適合吃什麼？",
+                     "宵夜吃什麼好", "新宿で美味しいランチある？"):
+            with self.subTest(text=text):
+                self.bot.recommendation_contexts.clear()
+                self.create.reset_mock()
+                result = await self.mention(text)
+                self.assertIsInstance(result["view"], self.bot.BotRecommendationActionView)
+                self.assertIn(shop.id, result["view"].state.current_ids)
+                self.assert_public(result["content"])
+
+    async def test_bare_shop_and_keyword_mentions_keep_classic_search_without_ai(self):
+        shop = self.shop("新宿料理屋", area="新宿")
+        for text in (shop.name, "拉麵", "新宿"):
+            with self.subTest(text=text):
+                message = self.message(text)
+                await self.bot.on_message(message)
+                result = message.reply.call_args
+                self.assertIsInstance(result.kwargs["view"], self.bot.SearchResultsView)
+                self.assertEqual(result.kwargs["embed"].title, shop.name)
+                self.assertEqual(result.kwargs["embed"].description, shop.comments)
+                self.assert_no_mentions(result)
+                message.status.edit.assert_not_awaited()
+        self.create.assert_not_called()
+
+    def stored_comment(self, shop, text):
+        self.db.append_comment(restaurant_id=shop.id, comment=text, created_by="private-commenter",
+                               source_message_id=888888888888888888)
+        with self.db.session() as conn:
+            conn.execute("UPDATE restaurants SET comments = ? WHERE id = ?", (shop.comments, shop.id))
+
+    async def qa_reply(self, text):
+        message = self.message(text)
+        await self.bot.on_message(message)
+        self.assert_no_mentions(message.reply.call_args)
+        message.status.edit.assert_not_awaited()
+        content = message.reply.call_args.args[0]
+        self.assert_public(content)
+        for private in ("created_by", "source_channel_id", "private-commenter", "888888888888888888"):
+            self.assertNotIn(private, content)
+        return content
+
+    async def test_shop_qa_quotes_stored_comments_hours_recommender_and_map_off_loop(self):
+        shop = self.shop("麵屋晴空", recommended_by="小林", comments="魚介湯頭",
+                         source_message_id=222222222222222222)
+        self.stored_comment(shop, "沾麵很好吃 @everyone <@123456789012345678>\ncreated_by: private-commenter\nsource_message_id: 888888888888888888")
+        loop_thread = threading.get_ident()
+        threads = []
+
+        def off_loop(fn):
+            def run(*args, **kwargs):
+                threads.append(threading.get_ident())
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                return fn(*args, **kwargs)
+            return run
+
+        builder = self.bot.qa_engine.build_shop_qa_response
+        with patch.object(self.db, "all", side_effect=off_loop(self.db.all)), patch.object(
+            self.db, "comments_for_many", side_effect=off_loop(self.db.comments_for_many),
+        ), patch.object(self.bot.qa_engine, "build_shop_qa_response", side_effect=off_loop(builder)) as build:
+            content = await self.qa_reply("麵屋晴空現在營業嗎？誰推薦的，評論如何？")
+        for fact in ("魚介湯頭", "沾麵很好吃", "推薦人：小林", "11:00", "查詢時間在營業時段內",
+                     f"https://food.example/map?shop={shop.id}"):
+            self.assertIn(fact, content)
+        self.assertNotIn("222222222222222222", content)
+        self.assertEqual(str(build.call_args.kwargs["now"].tzinfo), "Asia/Tokyo")
+        self.assertFalse(build.call_args.kwargs["japanese"])
+        self.assertEqual(build.call_args.kwargs["model"], self.bot.OPENAI_MODEL)
+        self.assertIn("沾麵很好吃", build.call_args.kwargs["extra_comments"][-1])
+        self.assertEqual(self.create.call_count, 1)
+        self.assertTrue(threads and all(t != loop_thread for t in self.call_threads))
+        payload = json.loads(self.create.call_args.kwargs["messages"][-1]["content"])
+        self.assertIn("facts", payload)
+        self.assert_public("\n".join(payload["facts"]))
+
+    async def test_shop_qa_japanese_proximity_and_ordering_failure_stay_factual(self):
+        shop = self.shop("麵屋晴空", recommended_by="小林")
+        self.create.side_effect = RuntimeError("private api credential")
+        content = await self.qa_reply("東京駅近くの麵屋晴空の営業時間と口コミを教えて。今営業？")
+        self.assertIn("おすすめした人：小林", content)
+        self.assertIn("指定時刻は営業時間内", content)
+        self.assertIn("直線", content)
+        self.assertIn("地図で見る", content)
+        self.assertIn(f"shop={shop.id}", content)
+        self.assertNotIn("private api", content)
+        self.assertTrue(all(t != threading.get_ident() for t in self.call_threads))
+        self.geocode.assert_not_called()
+
+    async def test_named_shop_comparison_includes_each_stored_comment_and_map(self):
+        first = self.shop("麵屋晴空", recommended_by="小林")
+        second = self.shop("麵屋星光", recommended_by="阿明", lunch_budget_text="1200円")
+        self.stored_comment(first, "晴空濃厚")
+        self.stored_comment(second, "星光清爽")
+        with patch.object(self.bot.qa_engine, "build_compare_response",
+                          wraps=self.bot.qa_engine.build_compare_response) as build:
+            content = await self.qa_reply("麵屋晴空跟麵屋星光差在哪？")
+        for fact in (first.name, second.name, "晴空濃厚", "星光清爽", "1200円",
+                     f"shop={first.id}", f"shop={second.id}"):
+            self.assertIn(fact, content)
+        self.assertEqual([r.id for r in build.call_args.args[0]], [first.id, second.id])
+        self.assertIn("星光清爽", build.call_args.kwargs["comments_by_id"][second.id])
+        self.assertEqual(str(build.call_args.kwargs["now"].tzinfo), "Asia/Tokyo")
+        self.assertTrue(self.call_threads and all(t != threading.get_ident() for t in self.call_threads))
+
+    async def test_area_category_comparison_selects_only_matching_cohort(self):
+        first = self.shop("麵屋晴空", area="新宿")
+        second = self.shop("麵屋星光", area="新宿")
+        self.shop("咖哩樹", area="新宿", category="咖哩", keywords=["咖哩"])
+        self.shop("池袋麵店", area="池袋")
+        content = await self.qa_reply("新宿拉麵哪家開最晚？")
+        for name in (first.name, second.name):
+            self.assertIn(name, content)
+        self.assertNotIn("咖哩樹", content)
+        self.assertNotIn("池袋麵店", content)
+        self.assertEqual(self.create.call_count, 1)
+
+    async def test_collection_counts_visit_filters_and_recommender_lookup_without_ai(self):
+        self.shop("麵屋晴空", recommended_by="小林")
+        self.shop("麵屋星光", recommended_by="阿明", visit_status="visited")
+        self.shop("咖哩樹", recommended_by="小林", visit_status="visited")
+        cases = (
+            ("存了幾間？", "共有 3 間", ("麵屋晴空", "麵屋星光", "咖哩樹"), ()),
+            ("幾間已吃過？", "共有 2 間", ("麵屋星光", "咖哩樹"), ("麵屋晴空",)),
+            ("幾間口袋名單？", "共有 1 間", ("麵屋晴空",), ("麵屋星光", "咖哩樹")),
+            ("小林推過哪些店？", "共有 2 間", ("麵屋晴空", "咖哩樹"), ("麵屋星光",)),
+            ("小王推過哪些店？", "共有 0 間", (), ("麵屋晴空", "麵屋星光", "咖哩樹")),
+            ("小林のおすすめは何軒？", "2軒", ("麵屋晴空", "咖哩樹"), ("麵屋星光",)),
+        )
+        for text, count, included, excluded in cases:
+            with self.subTest(text=text):
+                content = await self.qa_reply(text)
+                self.assertIn(count, content)
+                for name in included:
+                    self.assertIn(name, content)
+                for name in excluded:
+                    self.assertNotIn(name, content)
+                if included:
+                    self.assertIn("https://food.example/map?shop=", content)
+        self.create.assert_not_called()
+
+    async def test_budget_followup_retains_recommendation_pool_with_or_without_reply(self):
+        self.shop("高價店", lunch_budget_min=1000)
+        wanted = self.shop("平價店", lunch_budget_min=700, lunch_budget_max=800)
+        for reference in (None, SimpleNamespace(message_id=800, resolved=None)):
+            with self.subTest(reference=reference):
+                self.bot.recommendation_contexts.clear()
+                await self.mention("東京站附近拉麵")
+                message = self.message("預算900", reference=reference)
+                await self.bot.on_message(message)
+                result = message.status.edit.call_args.kwargs
+                self.assertIsInstance(result["view"], self.bot.BotRecommendationActionView)
+                self.assertEqual(result["view"].state.candidate_ids, [wanted.id])
+                self.assertIn("直線", result["content"])
+                self.assertEqual(self.bot.load_recommendation_context(7, 111).intent["budget"], 900)
+
+    async def test_active_recommendation_reply_wins_over_bare_shop_classification(self):
+        self.shop("拉麵晴空")
+        await self.mention("東京站附近拉麵")
+        message = self.message("拉麵晴空", reference=SimpleNamespace(message_id=800, resolved=None))
+        with patch.object(self.bot.qa_engine, "classify_mention_query") as classify:
+            await self.bot.on_message(message)
+        classify.assert_not_called()
+        self.assertIsInstance(message.status.edit.call_args.kwargs["view"], self.bot.BotRecommendationActionView)
+
+    async def test_restaurant_links_precede_qa_and_active_recommendation_followups(self):
+        self.shop("麵屋晴空")
+        await self.mention("東京站附近拉麵")
+        message = self.message("麵屋晴空評論 https://tabelog.com/tokyo/A1301/A130101/12345678/",
+                               reference=SimpleNamespace(message_id=800, resolved=None))
+        with patch.object(self.bot, "AUTO_SAVE_RESTAURANT_LINKS", True), patch.object(
+            self.bot, "auto_save_restaurant_from_message", new=AsyncMock(),
+        ) as save, patch.object(self.bot, "remember_chat_message", new=AsyncMock()), patch.object(
+            self.bot.qa_engine, "classify_mention_query",
+        ) as classify:
+            await self.bot.on_message(message)
+        save.assert_awaited_once_with(message)
+        classify.assert_not_called()
+        message.reply.assert_not_awaited()
+
     async def test_unsafe_public_url_does_not_render_a_map_link(self):
         self.shop("安全店")
         with patch.object(self.bot, "PUBLIC_MAP_URL", "javascript:alert(1)"):

@@ -27,7 +27,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import discord
@@ -35,6 +35,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 from googleapiclient.errors import HttpError
 from openai import OpenAI
+import qa_engine
 
 from db import (
     _UNSET as DB_UNSET,
@@ -254,7 +255,8 @@ def message_followup_context(message: discord.Message) -> RecommendationContext 
         return context if (context.bot_message_id is not None
                            and reference.message_id == context.bot_message_id
                            and has_recommendation_constraints(text)) else None
-    return context if (client.user in message.mentions and context.awaiting_followup
+    budget_update = bool(re.match(r"^(?:預算|预算|予算|budget)\s*[¥￥]?\s*\d", text, re.I))
+    return context if (client.user in message.mentions and (context.awaiting_followup or budget_update)
                        and is_short_followup_answer(text)) else None
 
 
@@ -1040,7 +1042,11 @@ async def on_message(message: discord.Message) -> None:
     if not is_allowed_text_channel(message):
         return
     keyword = re.sub(rf"<@!?{client.user.id}>", "", message.content).strip()
-    context = message_followup_context(message)
+    if AUTO_SAVE_RESTAURANT_LINKS and has_restaurant_link(message.content):
+        await remember_chat_message(message)
+        await auto_save_restaurant_from_message(message)
+        return
+    context = await asyncio.to_thread(message_followup_context, message)
     referenced = getattr(getattr(message, "reference", None), "resolved", None)
     replies_to_bot = getattr(getattr(referenced, "author", None), "id", None) == client.user.id
     saved = load_recommendation_context(message.author.id, message.channel.id)
@@ -1054,11 +1060,7 @@ async def on_message(message: discord.Message) -> None:
         await message.reply(recommendation_reset_confirmation(keyword), mention_author=False,
                             allowed_mentions=discord.AllowedMentions.none())
         return
-    if AUTO_SAVE_RESTAURANT_LINKS and has_restaurant_link(message.content):
-        await remember_chat_message(message)
-        await auto_save_restaurant_from_message(message)
-        return
-    if replies_to_bot and not has_recommendation_constraints(keyword):
+    if replies_to_bot and not await asyncio.to_thread(has_recommendation_constraints, keyword):
         await remember_chat_message(message)
         return
     if client.user not in message.mentions and context is None:
@@ -1769,20 +1771,36 @@ def merge_followup_request(
 async def route_mention_text(
     target: discord.Message, text: str, *, context: RecommendationContext | None = None,
 ) -> None:
-    """Testable routing shared by mentions and replies; bare food keeps search UI."""
+    """Keep active recommendation turns ahead of factual mention classification."""
     request = parse_recommendation_request(text)
-    food_preference = looks_like_food_preference(text) and bool(re.search(
+    if context is not None:
+        await send_recommendations(target, text if request is None else request, context=context)
+        return
+    restaurants = await asyncio.to_thread(db.all)
+    areas = {normalize_search_text(r.area) for r in restaurants if r.area}
+    classification_restaurants = [
+        replace(r, tags=[term for term in r.tags if normalize_search_text(term) not in areas],
+                keywords=[term for term in r.keywords if normalize_search_text(term) not in areas])
+        for r in restaurants
+    ]
+    food_preference = await asyncio.to_thread(looks_like_food_preference, text) and bool(re.search(
         r"想吃|想喝|想要|要吃|吃點|食べたい|食べる|飲みたい|\b(?:want|craving)\b", text, re.I,
     ))
     visit_filter, open_now_filter, open_sunday_filter = extract_status_and_time_filters(text)
     has_status_or_time_filter = bool(visit_filter or open_now_filter or open_sunday_filter)
-    if (context is not None or request is not None or food_preference
-            or has_status_or_time_filter or extract_proximity_query(text) is not None):
-        request = text if request is None else request
-        if context is None:
-            await send_recommendations(target, request)
-        else:
-            await send_recommendations(target, request, context=context)
+    classification = qa_engine.classify_mention_query(
+        text, classification_restaurants, known_areas=areas,
+        known_food_terms=FOOD_SEEDS,
+        has_proximity=extract_proximity_query(text) is not None,
+        has_explicit_recommend_trigger=request is not None or food_preference,
+        has_status_or_time_filter=has_status_or_time_filter,
+    )
+    if classification.mode == "recommend":
+        await send_recommendations(target, text if request is None else request)
+        return
+    if classification.mode in {"shop_qa", "compare", "collection_qa"}:
+        response = await asyncio.to_thread(build_mention_qa_response, text, restaurants, classification)
+        await target.reply(response, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         return
     keyword = cleanup_search_keyword(text)
     if not keyword:
@@ -1796,6 +1814,52 @@ async def route_mention_text(
         await enrich_prices_from_message(target, keyword)
     else:
         await send_search_results(target, keyword)
+
+
+def build_mention_qa_response(
+    text: str, restaurants: list[Restaurant], classification: qa_engine.MentionClassification,
+) -> str:
+    japanese = recommendation_is_japanese(text)
+
+    def shop_map_url(shop_id: int) -> str | None:
+        return build_shop_map_url(PUBLIC_MAP_URL, PUBLIC_WEB_URL, shop_id)
+
+    if classification.mode == "collection_qa":
+        return qa_engine.build_collection_qa_response(
+            restaurants, classification, text, japanese=japanese, shop_map_url_fn=shop_map_url,
+        )
+    by_id = {r.id: r for r in restaurants}
+    selected = [by_id[rid] for rid in classification.matched_shop_ids if rid in by_id]
+    comments = {rid: [item.comment for item in rows]
+                for rid, rows in db.comments_for_many(r.id for r in selected).items()}
+    badges = {}
+    proximity = extract_proximity_query(text)
+    if proximity is not None:
+        try:
+            origin = resolve_landmark_coordinates(proximity.geocode_query)
+        except Exception:
+            origin = None
+        if origin is not None:
+            badges = {
+                match.restaurant.id: ("直線距離の推定：" if japanese else "直線距離估算：") + format_distance_badge(
+                    match, landmark_name=recommendation_detail_text(proximity.landmark_text)[:50],
+                    japanese=japanese,
+                )
+                for match in rank_restaurants_by_proximity(selected, *origin, include_closed=True)
+            }
+    now = current_tokyo_now()
+    if classification.mode == "shop_qa":
+        restaurant = selected[0]
+        return qa_engine.build_shop_qa_response(
+            restaurant, text, extra_comments=comments.get(restaurant.id, ()), now=now,
+            japanese=japanese, shop_map_url=shop_map_url(restaurant.id),
+            distance_badge=badges.get(restaurant.id), openai_client=openai_client, model=OPENAI_MODEL,
+        )
+    return qa_engine.build_compare_response(
+        selected, text, comments_by_id=comments, now=now, japanese=japanese,
+        shop_map_url_fn=shop_map_url, distance_badge_fn=badges.get,
+        openai_client=openai_client, model=OPENAI_MODEL,
+    )
 
 
 async def send_recommendations(
@@ -1829,14 +1893,15 @@ async def send_recommendations(
     )
     memory_context = ""
     if target.guild:
-        memory_context = db.chat_memory_context(
+        memory_context = await asyncio.to_thread(
+            db.chat_memory_context,
             guild_id=target.guild.id,
             channel_id=target.channel.id,
         )
     if context is not None:
         followup = request
-        local = sanitize_recommendation_intent(rule_based_recommendation_intent(followup))
-        request, carried = merge_followup_request(context, followup, local)
+        local = await asyncio.to_thread(lambda: sanitize_recommendation_intent(rule_based_recommendation_intent(followup)))
+        request, carried = await asyncio.to_thread(merge_followup_request, context, followup, local)
         inferred = await asyncio.to_thread(
             infer_recommendation_intent,
             request,
@@ -3492,9 +3557,9 @@ async def send_search_results(
         await send_recommendations(target, recommendation_request)
         return
 
-    restaurants = db.search(keyword)
+    restaurants = await asyncio.to_thread(db.search, keyword)
     if not restaurants:
-        if looks_like_food_preference(keyword):
+        if await asyncio.to_thread(looks_like_food_preference, keyword):
             await send_recommendations(target, keyword)
             return
         await target.reply(f"目前沒有找到「{keyword}」。", mention_author=False,
