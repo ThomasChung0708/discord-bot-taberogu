@@ -24,6 +24,7 @@ import re
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -61,7 +62,16 @@ from hours_parser import (
     is_open_on_sunday,
     serialize_business_hours,
 )
+from geo_search import (
+    build_shop_map_url, extract_proximity_query, format_distance_badge,
+    rank_restaurants_by_proximity, resolve_landmark_coordinates,
+)
+from intent_fastpath import evaluate_intent_fastpath
 from openai_util import create_chat_completion, get_openai_model
+from recommend_views import (
+    QuickVisitReviewModal, QuickVisitShopSelectView,
+    RecommendationActionState, RecommendationActionView,
+)
 from sheets_sync import sync_restaurants_to_sheet
 from url_utils import sanitize_url, validate_url
 
@@ -302,6 +312,8 @@ TABELOG_STATUS_BADGES = {
     "paused": "[掲載保留]",
 }
 WISHLIST_INTENT_PHRASES = (
+    "還沒去過",
+    "还没去过",
     "口袋名單",
     "口袋名单",
     "還沒吃過",
@@ -1568,10 +1580,16 @@ async def send_recommendation_interaction(interaction: discord.Interaction, requ
         memory_context=memory_context,
         intent=intent,
         previous_exchange=previous_exchange,
+        with_actions=True,
+    )
+    content, view = recommendation_delivery(
+        content, request, getattr(getattr(interaction, "user", None), "id", None), interaction.channel_id,
     )
     sent = await interaction.followup.send(
-        content, ephemeral=False, allowed_mentions=discord.AllowedMentions.none(), wait=True,
+        content, ephemeral=False, allowed_mentions=discord.AllowedMentions.none(), wait=True, view=view,
     )
+    if view is not None:
+        view.message_id = getattr(sent, "id", None)
     if getattr(interaction, "user", None) is not None and interaction.channel_id is not None:
         remember_recommendation_context(
             interaction.user.id, interaction.channel_id, request, intent,
@@ -1686,6 +1704,10 @@ def merge_followup_request(
     """New area/food replaces the old preference; unspecified constraints survive."""
     merged = deepcopy(intent)
     local = sanitize_recommendation_intent(rule_based_recommendation_intent(request))
+    if local.get("proximity_text"):
+        merged["proximity_text"] = local["proximity_text"]
+    elif not list_from_intent(local, "area_terms") and context.intent.get("proximity_text"):
+        merged["proximity_text"] = context.intent["proximity_text"]
     for key in ("area_terms", "food_terms", "scene_terms"):
         # Explicit words win over guesses based on channel memory.
         merged[key] = (list_from_intent(local, key)
@@ -1754,7 +1776,8 @@ async def route_mention_text(
     ))
     visit_filter, open_now_filter, open_sunday_filter = extract_status_and_time_filters(text)
     has_status_or_time_filter = bool(visit_filter or open_now_filter or open_sunday_filter)
-    if context is not None or request is not None or food_preference or has_status_or_time_filter:
+    if (context is not None or request is not None or food_preference
+            or has_status_or_time_filter or extract_proximity_query(text) is not None):
         request = text if request is None else request
         if context is None:
             await send_recommendations(target, request)
@@ -1833,6 +1856,8 @@ async def send_recommendations(
             "open_sunday",
         ):
             intent[key] = carried[key]
+        if carried.get("proximity_text"):
+            intent["proximity_text"] = carried["proximity_text"]
     else:
         intent = await asyncio.to_thread(
             infer_recommendation_intent,
@@ -1846,8 +1871,15 @@ async def send_recommendations(
         memory_context=memory_context,
         intent=intent,
         previous_exchange=previous_exchange,
+        with_actions=True,
     )
-    await status.edit(content=response, allowed_mentions=discord.AllowedMentions.none())
+    response, view = recommendation_delivery(
+        response, request, getattr(getattr(target, "author", None), "id", None),
+        getattr(getattr(target, "channel", None), "id", None),
+    )
+    if view is not None:
+        view.message_id = getattr(status, "id", None)
+    await status.edit(content=response, view=view, allowed_mentions=discord.AllowedMentions.none())
     if getattr(target, "author", None) is not None and getattr(target, "channel", None) is not None:
         remember_recommendation_context(
             target.author.id, target.channel.id, user_request, intent,
@@ -1855,31 +1887,214 @@ async def send_recommendations(
         )
 
 
+@dataclass
+class RecommendationReply:
+    content: str
+    candidates: list[Restaurant]
+    shown: list[Restaurant]
+    japanese: bool
+    cards: dict[int, str]
+
+
+def recommendation_delivery(
+    reply: str | RecommendationReply, request: str, owner_id: int | None, channel_id: int | None,
+) -> tuple[str, BotRecommendationActionView | None]:
+    if not isinstance(reply, RecommendationReply):
+        return reply, None
+    state = RecommendationActionState(
+        request=request, candidate_ids=[r.id for r in reply.candidates],
+        current_ids=[r.id for r in reply.shown], shown_ids=[r.id for r in reply.shown],
+        japanese=reply.japanese, owner_user_id=owner_id, channel_id=channel_id,
+    )
+    return reply.content, BotRecommendationActionView(state, reply)
+
+
+class BotRecommendationActionView(RecommendationActionView):
+    def __init__(self, state: RecommendationActionState, reply: RecommendationReply) -> None:
+        self.message_id = None
+        self._visit_lock = asyncio.Lock()
+        self._restaurants = {r.id: r for r in reply.candidates}
+
+        def render(restaurants, japanese, cycled):
+            notice = ("候補を一周しました。" if japanese else "已看過全部店家，重新輪替。") if cycled else ""
+            return trim_discord_message("\n\n".join(filter(None, [notice, *(reply.cards[r.id] for r in restaurants)])))
+
+        super().__init__(
+            state, resolve_restaurants_fn=lambda ids: [self._restaurants[i] for i in ids if i in self._restaurants],
+            render_reroll_fn=render,
+            format_lucky_draw_fn=lambda r, japanese: reply.cards[r.id],
+            on_visit_review_fn=self.save_visit,
+        )
+
+    async def deny(self, interaction: discord.Interaction, content: str) -> None:
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    async def check_access(self, interaction: discord.Interaction, *, check_message: bool = True) -> bool:
+        allowed = (
+            not self.is_finished()
+            and interaction.user.id == self.state.owner_user_id
+            and interaction.channel_id == self.state.channel_id
+            and is_allowed_interaction_channel(interaction)
+        )
+        if check_message:
+            allowed = allowed and self.message_id is not None and getattr(interaction.message, "id", None) == self.message_id
+        if not allowed:
+            await self.deny(interaction, "この操作は利用できません。" if self.state.japanese else "目前無法使用這個操作，請重新提出推薦請求。")
+        return allowed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.check_access(interaction)
+
+    async def refresh_available(self) -> None:
+        available = await asyncio.to_thread(db.all)
+        ids = {r.id for r in available if is_recommendable_restaurant(r)}
+        self._restaurants = {rid: r for rid, r in self._restaurants.items() if rid in ids}
+
+    async def _on_reroll(self, interaction: discord.Interaction) -> None:
+        if await self.check_access(interaction):
+            try:
+                await interaction.response.defer()
+                await self.refresh_available()
+                view = self
+
+                class RerollInteraction:
+                    def __getattr__(self, name):
+                        return getattr(interaction, name)
+
+                    async def edit_original_response(self, **kwargs):
+                        try:
+                            return await interaction.edit_original_response(**kwargs)
+                        except discord.NotFound:
+                            sent = await interaction.followup.send(ephemeral=False, wait=True, **kwargs)
+                            view.message_id = sent.id
+
+                await super()._on_reroll(RerollInteraction())
+            except Exception:
+                await self.on_error(interaction, None, None)
+
+    async def _on_lucky_draw(self, interaction: discord.Interaction) -> None:
+        if await self.check_access(interaction):
+            try:
+                await interaction.response.defer()
+                await self.refresh_available()
+                await super()._on_lucky_draw(interaction)
+            except Exception:
+                await self.on_error(interaction, None, None)
+
+    async def _on_quick_visit(self, interaction: discord.Interaction) -> None:
+        if not await self.check_access(interaction):
+            return
+        await self.refresh_available()
+        restaurants = self.resolve_restaurants_fn(self.state.current_ids)
+        if len(restaurants) == 1:
+            await interaction.response.send_modal(BotQuickVisitModal(restaurants[0], self))
+        elif restaurants:
+            view = QuickVisitShopSelectView(
+                restaurants, on_visit_review_fn=self.save_visit, japanese=self.state.japanese,
+                source_message_id=self.message_id,
+            )
+
+            async def select(click):
+                if not await self.check_access(click, check_message=False):
+                    return
+                restaurant = next((r for r in restaurants if str(r.id) == view.select.values[0]), None)
+                if restaurant is not None:
+                    await click.response.send_modal(BotQuickVisitModal(restaurant, self))
+
+            view.select.callback = select
+            await interaction.response.send_message(
+                "訪問したお店を選んでください。" if self.state.japanese else "請選擇你到訪的餐廳。",
+                view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await self.deny(interaction, "このお店は見つかりませんでした。" if self.state.japanese else "找不到這間餐廳，可能已被刪除了。")
+
+    async def save_visit(
+        self, restaurant_id: int, note: str, author: str, source_message_id: int | None,
+    ) -> Restaurant | None:
+        if restaurant_id not in self._restaurants or source_message_id != self.message_id:
+            return None
+        async with self._visit_lock:
+            return await asyncio.to_thread(self._save_visit, restaurant_id, note, author, source_message_id)
+
+    def _save_visit(
+        self, restaurant_id: int, note: str, author: str, source_message_id: int | None,
+    ) -> Restaurant | None:
+        restaurant = mark_restaurant_visit_status(restaurant_id, "visited")
+        if restaurant is not None and note:
+            already_saved = any(
+                item.source_message_id == source_message_id and item.created_by == author and item.comment == note
+                for item in db.comments_for(restaurant_id)
+            )
+            if not already_saved:
+                restaurant = db.append_comment(
+                    restaurant_id=restaurant_id, comment=note, created_by=author,
+                    source_message_id=source_message_id,
+                )
+        return restaurant
+
+    async def on_error(self, interaction, error, item):
+        await self.deny(interaction, "保存または操作に失敗しました。もう一度お試しください。" if self.state.japanese
+                        else "儲存或操作失敗，請再試一次。")
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+
+
+class BotQuickVisitModal(QuickVisitReviewModal):
+    def __init__(self, restaurant: Restaurant, action_view: BotRecommendationActionView) -> None:
+        super().__init__(restaurant, on_submit_fn=action_view.save_visit, japanese=action_view.state.japanese)
+        self.action_view = action_view
+        self.source_message_id = action_view.message_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if await self.action_view.check_access(interaction, check_message=False):
+            try:
+                await super().on_submit(interaction)
+            except Exception:
+                await self.action_view.on_error(interaction, None, None)
+
+
 def build_recommendation_response(
     request: str, memory_context: str = "", *, intent: dict[str, object] | None = None,
     previous_exchange: dict[str, object] | None = None,
-) -> str:
+    with_actions: bool = False,
+) -> str | RecommendationReply:
     """Build a recommendation message without inventing restaurants."""
 
     intent = intent if intent is not None else infer_recommendation_intent(
         request, memory_context=memory_context, previous_exchange=previous_exchange,
     )
     now = current_tokyo_now()
+    proximity = extract_proximity_query(str(intent.get("proximity_text") or request))
+    distance_badges = {}
+    japanese = intent.get("response_japanese", recommendation_is_japanese(request))
+    if proximity is not None:
+        try:
+            origin = resolve_landmark_coordinates(proximity.geocode_query)
+        except Exception:
+            origin = None
+        if origin is None:
+            return ("場所を確認できませんでした。駅名や目印をもう少し詳しく教えてください。" if japanese
+                    else "無法確認這個地點的位置，請提供更完整的車站或地標名稱。")
+        intent = {**intent, "proximity_origin": origin}
     areas = list_from_intent(intent, "area_terms")
     candidates = recommendation_candidates(
         request,
         memory_context=memory_context,
         intent=intent,
-        limit=10,
+        limit=max(10, len(db.all())) if with_actions or proximity else 10,
     )
-    japanese = intent.get("response_japanese", recommendation_is_japanese(request))
     broad = recommendation_is_broad(request, intent)
     used_area_fallback = False
     used_visit_status_fallback = False
     food_request = " ".join(requested_food_terms(intent))
     if food_request:
         candidates = [r for r in candidates if restaurant_matches_requested_food(r, food_request)]
-    if not candidates and intent.get("visit_status"):
+    if not candidates and intent.get("visit_status") and proximity is None:
         relaxed_intent = {**intent, "visit_status": None}
         relaxed_candidates = recommendation_candidates(
             request,
@@ -1894,10 +2109,13 @@ def build_recommendation_response(
         if relaxed_candidates:
             candidates = relaxed_candidates
             used_visit_status_fallback = True
-    if not candidates:
+    if not candidates and proximity is None:
         candidates = no_match_alternatives(request, intent)
         used_area_fallback = bool(candidates)
     if not candidates:
+        if proximity is not None:
+            return ("距離と条件を確認できるお店がありません。座標未記録のお店は含めていません。" if japanese
+                    else "沒有能確認距離且符合條件的店家，未記錄座標的店家未列入。")
         only_closed_matched = any(not is_recommendable_restaurant(r) for r in db.all())
         notice = recommendation_no_match_notice(
             request,
@@ -1911,7 +2129,7 @@ def build_recommendation_response(
 
     ranked = [] if used_area_fallback else rank_recommendations_with_ai(
         request,
-        candidates,
+        candidates[:10],
         memory_context=memory_context,
         intent=intent,
         previous_exchange=previous_exchange,
@@ -1924,17 +2142,27 @@ def build_recommendation_response(
         if restaurant.id in by_id and restaurant.id not in seen:
             choices.append((by_id[restaurant.id], reason))
             seen.add(restaurant.id)
-    ordered = select_ordered_recommendations(
+    display_limit = min(3, proximity.limit or 3) if proximity else 3
+    ordered = candidates[:display_limit] if proximity else select_ordered_recommendations(
         [r for r, _ in choices],
         intent=intent,
-        limit=3,
+        limit=display_limit,
         diversify=bool(broad or used_area_fallback),
         now=now,
     )
     reasons = {r.id: reason for r, reason in choices}
     choices = [(r, reasons[r.id]) for r in ordered]
+    if proximity is not None:
+        distance_badges = {
+            match.restaurant.id: format_distance_badge(
+                match, landmark_name=recommendation_detail_text(proximity.landmark_text)[:50], japanese=japanese,
+            )
+            for match in rank_restaurants_by_proximity(candidates, *origin, query=proximity)
+        }
 
     lines = []
+    if proximity is not None:
+        lines.append("直線距離からの推定です。徒歩時間は目安です。" if japanese else "距離依直線距離計算，步行時間為估算。")
     if used_visit_status_fallback:
         requested_visit = intent.get("visit_status")
         if japanese:
@@ -1951,45 +2179,73 @@ def build_recommendation_response(
             )
     if used_area_fallback:
         lines.append(recommendation_no_match_notice(request, intent, japanese=japanese))
-    budget_request = recommendation_budget(intent, request) is not None or any(
-        word in request for word in ["便宜", "平價", "省錢", "預算", "安い", "安く", "予算", "格安"]
+    content = render_recommendation_choices(
+        choices, japanese=bool(japanese), distance_badges=distance_badges,
+        budget_request=recommendation_budget(intent, request) is not None or any(
+            word in request for word in ["便宜", "平價", "省錢", "預算", "安い", "安く", "予算", "格安"]
+        ), pizza_fallback=used_area_fallback and requests_pizza(food_request),
     )
-    for index, (restaurant, reason) in enumerate(choices):
-        reason = clean_recommendation_reason(reason, restaurant, japanese=japanese)
-        if index == 0:
-            title = f"まずは**{restaurant.name}**がおすすめ。" if japanese else f"我會先選：**{restaurant.name}**"
+    lines.append(content)
+    if used_area_fallback:
+        lines.append("同じエリアで別の料理にするか、他のエリアも試してみる？" if japanese
+                     else "想留在原地區換種料理，還是試試其他地區？")
+    elif broad and proximity is None:
+        if areas:
+            lines.append("どんな料理の気分？" if japanese else "今天比較想吃哪一種料理？")
         else:
-            title = f"{'別の選択肢：' if japanese else '也可以選：'}**{restaurant.name}**"
+            lines.append("エリアや料理の希望はある？" if japanese else "想限定哪個地區或哪種料理嗎？")
+    content = trim_discord_message("\n\n".join(lines))
+    if with_actions:
+        cards = {r.id: render_recommendation_choices(
+            [(r, "")], japanese=bool(japanese), distance_badges=distance_badges,
+        ) for r in candidates}
+        return RecommendationReply(content, candidates, ordered, bool(japanese), cards)
+    return content
+
+
+def render_recommendation_choices(
+    choices: list[tuple[Restaurant, str]], *, japanese: bool = False,
+    distance_badges: dict[int, str] | None = None, budget_request: bool = False,
+    pizza_fallback: bool = False,
+) -> str:
+    lines = []
+    for index, (restaurant, reason) in enumerate(choices):
+        reason = clean_recommendation_reason(reason, restaurant, japanese=japanese)[:160]
+        name = discord.utils.escape_markdown(recommendation_detail_text(restaurant.name)[:100])
+        if index == 0:
+            title = f"まずは**{name}**がおすすめ。" if japanese else f"我會先選：**{name}**"
+        else:
+            title = f"{'別の選択肢：' if japanese else '也可以選：'}**{name}**"
         details = " / ".join(filter(None, (
             recommendation_detail_text(restaurant.category),
             recommendation_detail_text(restaurant.area),
         )))
-        parts = [title, details, reason]
-        if used_area_fallback and requests_pizza(food_request) and not restaurant_has_recorded_pizza(restaurant):
+        parts = [title, details[:80], reason]
+        if distance_badges and restaurant.id in distance_badges:
+            parts.append(distance_badges[restaurant.id])
+        if pizza_fallback and not restaurant_has_recorded_pizza(restaurant):
             if normalize_search_text("イタリアン") in normalize_search_text(restaurant.category):
                 parts.append("イタリア料理の記録のみで、ピザの提供は未記録。" if japanese
                              else "僅記錄為義大利料理，未記錄有供應披薩。")
         price = recommendation_price_text(restaurant, japanese=japanese)
         if price:
-            parts.append(price)
+            parts.append(price[:80])
         elif budget_request:
             parts.append("予算は未記録なので、価格は要確認。" if japanese else "預算尚未記錄，價格需要再確認。")
         links = []
-        if restaurant.tabelog_url:
-            links.append(f"[食べログ]({restaurant.tabelog_url})")
-        if restaurant.google_maps_url:
-            links.append(f"[Google Maps]({restaurant.google_maps_url})")
+        if url := sanitize_url(restaurant.tabelog_url):
+            links.append(f"[食べログ]({url})")
+        if url := sanitize_url(restaurant.google_maps_url):
+            links.append(f"[Google Maps]({url})")
+        if url := build_shop_map_url(PUBLIC_MAP_URL, PUBLIC_WEB_URL, restaurant.id):
+            parts.insert(2, f"[{'地図で見る' if japanese else '地圖查看'}]({url})")
         if links:
-            parts.append(" / ".join(links))
-        lines.append("\n".join(part for part in parts if part))
-    if used_area_fallback:
-        lines.append("同じエリアで別の料理にするか、他のエリアも試してみる？" if japanese
-                     else "想留在原地區換種料理，還是試試其他地區？")
-    elif broad:
-        if areas:
-            lines.append("どんな料理の気分？" if japanese else "今天比較想吃哪一種料理？")
-        else:
-            lines.append("エリアや料理の希望はある？" if japanese else "想限定哪個地區或哪種料理嗎？")
+            parts.extend(links)
+        block = ""
+        for part in filter(None, parts):
+            if len(block) + len(part) + 1 <= 600:
+                block += ("\n" if block else "") + part
+        lines.append(block)
     return trim_discord_message("\n\n".join(lines))
 
 
@@ -2164,6 +2420,48 @@ def recommendation_candidates(
     requested_visit = intent.get("visit_status")
     open_now = bool(intent.get("open_now"))
     open_sunday = bool(intent.get("open_sunday"))
+    proximity = extract_proximity_query(str(intent.get("proximity_text") or request))
+    if proximity is not None:
+        origin = intent.get("proximity_origin")
+        if origin is None:
+            try:
+                origin = resolve_landmark_coordinates(proximity.geocode_query)
+            except Exception:
+                return []
+        if origin is None:
+            return []
+        eligible = []
+        exclude_tokens = recommendation_tokens(" ".join(list_from_intent(intent, "exclude_terms")))
+        landmark = normalize_search_text(proximity.landmark_text)
+        other_areas = [a for a in area_terms if normalize_search_text(a) not in landmark]
+        food_aliases = {normalize_search_text(alias) for food in food_terms
+                        for alias in [food, *recommendation_synonyms(food)]}
+        explicit_details = [
+            normalize_search_text(term) for term in recommendation_known_values()["tags"]
+            if normalize_search_text(term) in normalize_search_text(request)
+            and normalize_search_text(term) not in food_aliases
+            and normalize_search_text(term) not in landmark
+            and normalize_search_text(term) not in exclude_tokens
+            and not _is_status_or_time_phrase(term)
+        ]
+        for restaurant in filter_restaurants_by_area(restaurants, other_areas):
+            if requested_visit and restaurant.visit_status != requested_visit:
+                continue
+            if restaurant_hours_match_rank(restaurant, intent, now=now) is None:
+                continue
+            if budget is not None and not restaurant_matches_budget(restaurant, budget):
+                continue
+            if food_terms and not restaurant_matches_requested_food(restaurant, " ".join(food_terms)):
+                continue
+            if exclude_tokens and score_restaurant_for_request(restaurant, exclude_tokens, None) > 0:
+                continue
+            if any(score_restaurant_for_request(restaurant, [term], None, include_area=False) == 0
+                   for term in explicit_details):
+                continue
+            eligible.append(restaurant)
+        return [m.restaurant for m in rank_restaurants_by_proximity(
+            eligible, *origin, query=proximity,
+        )][:limit]
     search_pool = filter_restaurants_by_area(restaurants, area_terms)
     if requested_visit in {"wishlist", "visited"}:
         search_pool = [
@@ -2398,7 +2696,23 @@ def infer_recommendation_intent(
     """Turn a natural sentence into DB search intent before candidate lookup."""
 
     known = recommendation_known_values()
-    fallback = rule_based_recommendation_intent(request)
+    fallback = sanitize_recommendation_intent(rule_based_recommendation_intent(request))
+    proximity = extract_proximity_query(str(fallback.get("proximity_text") or request))
+    fastpath_request = request
+    if proximity is not None:
+        fastpath_request = re.sub(
+            r"(\d+(?:\.\d+)?)\s*(km|キロメートル|キロ|メートル|m|米)(?![a-z])",
+            lambda match: match[1] + ("公里" if match[2].lower() in {"km", "キロメートル", "キロ"} else "公尺"),
+            unicodedata.normalize("NFKC", request), flags=re.I,
+        )
+    decision = evaluate_intent_fastpath(
+        fastpath_request, fallback, memory_context=memory_context, previous_exchange=previous_exchange,
+        proximity_landmark=proximity.landmark_text if proximity else None,
+    )
+    fallback = decision.enriched_intent
+    fallback["response_japanese"] = recommendation_is_japanese(request)
+    if decision.skip_ai_intent:
+        return fallback
     try:
         response = create_chat_completion(
             openai_client,
@@ -2450,6 +2764,8 @@ def infer_recommendation_intent(
         )
         data = json.loads(response.choices[0].message.content or "{}")
         intent = sanitize_recommendation_intent(merge_recommendation_intents(fallback, data))
+        if proximity is not None:
+            intent["budget"] = fallback["budget"]
         if previous_exchange is not None:
             explicit = sanitize_recommendation_intent(fallback)
             for key in ("area_terms", "food_terms", "scene_terms"):
@@ -2559,6 +2875,13 @@ def rule_based_recommendation_intent(request: str) -> dict[str, object]:
 
     visit_status, open_now, open_sunday = extract_status_and_time_filters(request)
     cleaned_request = strip_status_and_time_phrases(request)
+    proximity = extract_proximity_query(request)
+    budget_text = cleaned_request
+    if proximity is not None:
+        budget_text = re.sub(
+            r"\d+(?:\.\d+)?\s*(?:公里|公尺|km|m|米|キロメートル|キロ|メートル|分鐘|分钟|分|間|家|軒)",
+            "", unicodedata.normalize("NFKC", budget_text), flags=re.I,
+        )
     terms = recommendation_tokens(cleaned_request)
     normalized = normalize_search_text(cleaned_request)
     area_terms: list[str] = []
@@ -2631,7 +2954,8 @@ def rule_based_recommendation_intent(request: str) -> dict[str, object]:
         "food_terms": unique_texts(food_terms),
         "scene_terms": unique_texts(scene_terms),
         "exclude_terms": exclude_terms,
-        "budget": parse_first_int(cleaned_request),
+        "budget": parse_first_int(budget_text),
+        "proximity_text": request if proximity else None,
         "visit_status": visit_status,
         "open_now": open_now,
         "open_sunday": open_sunday,
@@ -2698,6 +3022,8 @@ def recommendation_budget(intent: dict[str, object], request: str) -> int | None
     budget = intent.get("budget")
     if isinstance(budget, int):
         return budget
+    if intent.get("proximity_text") or extract_proximity_query(request) is not None:
+        return None
     return parse_first_int(request)
 
 
@@ -4004,6 +4330,8 @@ def restaurant_embed(restaurant: Restaurant) -> discord.Embed:
         embed.add_field(name="食べログ", value=restaurant.tabelog_url, inline=False)
     if restaurant.google_maps_url:
         embed.add_field(name="Google Maps", value=restaurant.google_maps_url, inline=False)
+    if url := build_shop_map_url(PUBLIC_MAP_URL, PUBLIC_WEB_URL, restaurant.id):
+        embed.add_field(name="地圖查看", value=url, inline=False)
     thumbnail_url = discord_embed_image_url(restaurant.image_url)
     if thumbnail_url:
         embed.set_thumbnail(url=thumbnail_url)
