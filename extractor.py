@@ -9,11 +9,15 @@ bot.py 會把 Discord 訊息整理成 MessageSnippet，交給這個模組。
 3. 呼叫 OpenAI，把訊息整理成結構化餐廳資料
 """
 
-import json
-import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+import json
+import os
+from pathlib import Path
+import re
+import uuid
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import requests
@@ -23,11 +27,25 @@ from openai import OpenAI
 from openai_util import create_chat_completion
 
 
+BASE_DIR = Path(__file__).resolve().parent
 TABELOG_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)?tabelog\.com/[^\s)>]+", re.I)
 GOOGLE_MAPS_RE = re.compile(
     r"https?://(?:www\.)?(?:google\.[^\s)>]+/maps|maps\.app\.goo\.gl|goo\.gl/maps)/[^\s)>]+",
     re.I,
 )
+TABELOG_HEADERS = {
+    "User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1",
+    "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
+}
+DISCORD_IMAGE_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+ALLOWED_IMAGE_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 
 
 @dataclass(frozen=True)
@@ -98,6 +116,81 @@ def find_google_maps_url(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+def _fetch_tabelog_soup(url: str | None, *, timeout: int = 6) -> BeautifulSoup | None:
+    if not url:
+        return None
+    try:
+        resp = requests.get(
+            url,
+            timeout=timeout,
+            headers=TABELOG_HEADERS,
+        )
+        resp.raise_for_status()
+    except requests.RequestException:
+        return None
+    return BeautifulSoup(resp.text, "html.parser")
+
+
+def _parse_tabelog_title_from_soup(soup: BeautifulSoup) -> str | None:
+    og_title = soup.find("meta", property="og:title")
+    if og_title and og_title.get("content"):
+        return str(og_title["content"]).strip()
+    if soup.title and soup.title.string:
+        return soup.title.string.strip()
+    return None
+
+
+def _parse_tabelog_image_url_from_soup(soup: BeautifulSoup) -> str | None:
+    for selector in (
+        {"property": "og:image"},
+        {"name": "twitter:image"},
+    ):
+        image = soup.find("meta", selector)
+        if image and image.get("content"):
+            return str(image["content"]).strip()
+    return None
+
+
+def _parse_tabelog_price_info_from_soup(soup: BeautifulSoup) -> PriceInfo:
+    page_text = soup.get_text("\n", strip=True)
+    dinner_text = find_price_near_label(page_text, ["夜", "ディナー", "Dinner"])
+    lunch_text = find_price_near_label(page_text, ["昼", "ランチ", "Lunch"])
+
+    if not dinner_text or not lunch_text:
+        prices = PRICE_RE.findall(page_text)
+        if prices:
+            dinner_text = dinner_text or prices[0]
+        if len(prices) > 1:
+            lunch_text = lunch_text or prices[1]
+
+    lunch_min, lunch_max = parse_budget_range(lunch_text)
+    dinner_min, dinner_max = parse_budget_range(dinner_text)
+    updated_at = None
+    if lunch_text or dinner_text:
+        updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return PriceInfo(
+        lunch_budget_text=lunch_text,
+        lunch_budget_min=lunch_min,
+        lunch_budget_max=lunch_max,
+        dinner_budget_text=dinner_text,
+        dinner_budget_min=dinner_min,
+        dinner_budget_max=dinner_max,
+        price_updated_at=updated_at,
+    )
+
+
+def _parse_tabelog_business_hours_from_soup(soup: BeautifulSoup) -> BusinessHoursInfo:
+    hours_text = find_business_hours_in_tables(soup) or find_business_hours_in_text(
+        soup.get_text("\n", strip=True)
+    )
+    if not hours_text:
+        return BusinessHoursInfo()
+    return BusinessHoursInfo(
+        business_hours_text=normalize_business_hours_text(hours_text),
+        business_hours_updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+
+
 def fetch_tabelog_title(url: str | None) -> str | None:
     """讀取食べログ頁面標題。
 
@@ -105,25 +198,8 @@ def fetch_tabelog_title(url: str | None) -> str | None:
     bot 仍會把原本 Discord 訊息交給 AI 判斷。
     """
 
-    if not url:
-        return None
-    try:
-        resp = requests.get(
-            url,
-            timeout=3,
-            headers={"User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1"},
-        )
-        resp.raise_for_status()
-    except requests.RequestException:
-        return None
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    og_title = soup.find("meta", property="og:title")
-    if og_title and og_title.get("content"):
-        return str(og_title["content"]).strip()
-    if soup.title and soup.title.string:
-        return soup.title.string.strip()
-    return None
+    soup = _fetch_tabelog_soup(url, timeout=3)
+    return _parse_tabelog_title_from_soup(soup) if soup is not None else None
 
 
 def parse_tabelog_title(title: str | None) -> tuple[str | None, str | None, str | None]:
@@ -153,30 +229,8 @@ def parse_tabelog_title(title: str | None) -> tuple[str | None, str | None, str 
 def fetch_tabelog_image_url(url: str | None) -> str | None:
     """Best-effort fetch of the restaurant preview image from Tabelog."""
 
-    if not url:
-        return None
-    try:
-        resp = requests.get(
-            url,
-            timeout=5,
-            headers={
-                "User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1",
-                "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
-            },
-        )
-        resp.raise_for_status()
-    except requests.RequestException:
-        return None
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    for selector in [
-        {"property": "og:image"},
-        {"name": "twitter:image"},
-    ]:
-        image = soup.find("meta", selector)
-        if image and image.get("content"):
-            return str(image["content"]).strip()
-    return None
+    soup = _fetch_tabelog_soup(url, timeout=5)
+    return _parse_tabelog_image_url_from_soup(soup) if soup is not None else None
 
 
 def fetch_tabelog_price_info(url: str | None) -> PriceInfo:
@@ -186,47 +240,8 @@ def fetch_tabelog_price_info(url: str | None) -> PriceInfo:
     找不到價格就回傳空 PriceInfo，不讓保存餐廳失敗。
     """
 
-    if not url:
-        return PriceInfo()
-    try:
-        resp = requests.get(
-            url,
-            timeout=6,
-            headers={
-                "User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1",
-                "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
-            },
-        )
-        resp.raise_for_status()
-    except requests.RequestException:
-        return PriceInfo()
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    page_text = soup.get_text("\n", strip=True)
-    dinner_text = find_price_near_label(page_text, ["夜", "ディナー", "Dinner"])
-    lunch_text = find_price_near_label(page_text, ["昼", "ランチ", "Lunch"])
-
-    if not dinner_text or not lunch_text:
-        prices = PRICE_RE.findall(page_text)
-        if prices:
-            dinner_text = dinner_text or prices[0]
-        if len(prices) > 1:
-            lunch_text = lunch_text or prices[1]
-
-    lunch_min, lunch_max = parse_budget_range(lunch_text)
-    dinner_min, dinner_max = parse_budget_range(dinner_text)
-    updated_at = None
-    if lunch_text or dinner_text:
-        updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    return PriceInfo(
-        lunch_budget_text=lunch_text,
-        lunch_budget_min=lunch_min,
-        lunch_budget_max=lunch_max,
-        dinner_budget_text=dinner_text,
-        dinner_budget_min=dinner_min,
-        dinner_budget_max=dinner_max,
-        price_updated_at=updated_at,
-    )
+    soup = _fetch_tabelog_soup(url, timeout=6)
+    return _parse_tabelog_price_info_from_soup(soup) if soup is not None else PriceInfo()
 
 
 def fetch_tabelog_business_hours(url: str | None) -> BusinessHoursInfo:
@@ -236,31 +251,14 @@ def fetch_tabelog_business_hours(url: str | None) -> BusinessHoursInfo:
     找不到再用頁面文字附近的行數當備援。失敗時回傳空值，不影響保存餐廳。
     """
 
-    if not url:
-        return BusinessHoursInfo()
-    try:
-        resp = requests.get(
-            url,
-            timeout=6,
-            headers={
-                "User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1",
-                "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
-            },
-        )
-        resp.raise_for_status()
-    except requests.RequestException:
-        return BusinessHoursInfo()
+    soup = _fetch_tabelog_soup(url, timeout=6)
+    return _parse_tabelog_business_hours_from_soup(soup) if soup is not None else BusinessHoursInfo()
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    hours_text = find_business_hours_in_tables(soup) or find_business_hours_in_text(
-        soup.get_text("\n", strip=True)
-    )
-    if not hours_text:
-        return BusinessHoursInfo()
-    return BusinessHoursInfo(
-        business_hours_text=normalize_business_hours_text(hours_text),
-        business_hours_updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    )
+
+_ORIG_FETCH_TABELOG_TITLE = fetch_tabelog_title
+_ORIG_FETCH_TABELOG_IMAGE_URL = fetch_tabelog_image_url
+_ORIG_FETCH_TABELOG_PRICE_INFO = fetch_tabelog_price_info
+_ORIG_FETCH_TABELOG_BUSINESS_HOURS = fetch_tabelog_business_hours
 
 
 def find_business_hours_in_tables(soup: BeautifulSoup) -> str | None:
@@ -589,11 +587,23 @@ def extract_restaurant(
         all_text.append(msg.content)
 
     combined = "\n".join(all_text)
-    attachment_image_url = first_image_url(messages)
     tabelog_url = find_tabelog_url(combined)
     google_maps_url = find_google_maps_url(combined)
     google_maps_place_name = place_name_from_google_maps_url(google_maps_url)
-    tabelog_title = fetch_tabelog_title(tabelog_url)
+    fetched_soups: dict[str, BeautifulSoup | None] = {}
+
+    def get_tabelog_soup(url: str | None) -> BeautifulSoup | None:
+        if not url:
+            return None
+        if url not in fetched_soups:
+            fetched_soups[url] = _fetch_tabelog_soup(url, timeout=6)
+        return fetched_soups[url]
+
+    if fetch_tabelog_title is _ORIG_FETCH_TABELOG_TITLE:
+        soup = get_tabelog_soup(tabelog_url)
+        tabelog_title = _parse_tabelog_title_from_soup(soup) if soup is not None else None
+    else:
+        tabelog_title = fetch_tabelog_title(tabelog_url)
     tabelog_title_name, tabelog_title_area, tabelog_title_category = parse_tabelog_title(tabelog_title)
 
     prompt = {
@@ -643,9 +653,24 @@ def extract_restaurant(
     if not tabelog_url:
         tabelog_url = find_tabelog_url_by_search(name, area)
     google_url = google_maps_url or (google_maps_search_url(name, area) if name else None)
-    price_info = fetch_tabelog_price_info(tabelog_url)
-    hours_info = fetch_tabelog_business_hours(tabelog_url)
-    image_url = attachment_image_url or fetch_tabelog_image_url(tabelog_url)
+    if fetch_tabelog_price_info is _ORIG_FETCH_TABELOG_PRICE_INFO:
+        soup = get_tabelog_soup(tabelog_url)
+        price_info = _parse_tabelog_price_info_from_soup(soup) if soup is not None else PriceInfo()
+    else:
+        price_info = fetch_tabelog_price_info(tabelog_url)
+    if fetch_tabelog_business_hours is _ORIG_FETCH_TABELOG_BUSINESS_HOURS:
+        soup = get_tabelog_soup(tabelog_url)
+        hours_info = _parse_tabelog_business_hours_from_soup(soup) if soup is not None else BusinessHoursInfo()
+    else:
+        hours_info = fetch_tabelog_business_hours(tabelog_url)
+    attachment_image_url = _resolve_attachment_image_url(messages)
+    if attachment_image_url:
+        image_url = attachment_image_url
+    elif fetch_tabelog_image_url is _ORIG_FETCH_TABELOG_IMAGE_URL:
+        soup = get_tabelog_soup(tabelog_url)
+        image_url = _parse_tabelog_image_url_from_soup(soup) if soup is not None else None
+    else:
+        image_url = fetch_tabelog_image_url(tabelog_url)
 
     return ExtractionResult(
         name=name,
@@ -678,13 +703,122 @@ def _clean_optional(value: object) -> str | None:
     return text or None
 
 
+def detect_image_type(data: bytes | bytearray) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def is_discord_attachment_url(url: str) -> bool:
+    parsed = urlparse(str(url).strip())
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and (parsed.hostname or "").lower() in DISCORD_IMAGE_HOSTS
+    )
+
+
+def _header_value(headers: object, name: str) -> str | None:
+    if not isinstance(headers, Mapping):
+        return None
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target:
+            return str(value)
+    return None
+
+
+def _restaurant_image_dir() -> Path:
+    upload_dir_value = os.getenv("UPLOAD_DIR", "uploads").strip() or "uploads"
+    upload_dir = Path(upload_dir_value)
+    if not upload_dir.is_absolute():
+        upload_dir = BASE_DIR / upload_dir
+    return upload_dir / "restaurants"
+
+
+def download_discord_image_attachment(url: str) -> str | None:
+    if not is_discord_attachment_url(url):
+        return None
+    resp = None
+    try:
+        resp = requests.get(
+            url,
+            timeout=6,
+            stream=True,
+            headers={"User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1"},
+        )
+        resp.raise_for_status()
+        final_url = getattr(resp, "url", None)
+        if isinstance(final_url, str) and final_url and not is_discord_attachment_url(final_url):
+            return None
+        content_length = _header_value(getattr(resp, "headers", None), "content-length")
+        if content_length is not None:
+            try:
+                size = int(content_length)
+            except ValueError:
+                return None
+            if size < 0 or size > MAX_IMAGE_BYTES:
+                return None
+        data = bytearray()
+        iter_content = getattr(resp, "iter_content", None)
+        chunks = iter_content(chunk_size=65536) if callable(iter_content) else [getattr(resp, "content", b"")]
+        for chunk in chunks:
+            if not chunk:
+                continue
+            if len(data) + len(chunk) > MAX_IMAGE_BYTES:
+                return None
+            data.extend(chunk)
+    except requests.RequestException:
+        return None
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+
+    if not data:
+        return None
+    detected_type = detect_image_type(data)
+    if not detected_type:
+        return None
+    suffix = ALLOWED_IMAGE_TYPES[detected_type]
+    filename = f"discord-{uuid.uuid4().hex}{suffix}"
+    image_dir = _restaurant_image_dir()
+    try:
+        image_dir.mkdir(parents=True, exist_ok=True)
+        (image_dir / filename).write_bytes(data)
+    except OSError:
+        return None
+    return f"/uploads/restaurants/{filename}"
+
+
+def _iter_image_attachment_urls(messages: list[MessageSnippet]) -> list[str]:
+    urls: list[str] = []
+    for message in messages:
+        for url in message.attachment_urls:
+            raw_url = str(url)
+            if urlparse(raw_url).path.lower().endswith(IMAGE_EXTENSIONS):
+                urls.append(raw_url)
+    return urls
+
+
 def first_image_url(messages: list[MessageSnippet]) -> str | None:
     """Use the first Discord image attachment as the restaurant card image."""
 
-    image_extensions = (".jpg", ".jpeg", ".png", ".webp", ".gif")
-    for message in messages:
-        for url in message.attachment_urls:
-            clean_url = str(url).split("?", 1)[0].lower()
-            if clean_url.endswith(image_extensions):
-                return str(url)
+    urls = _iter_image_attachment_urls(messages)
+    return urls[0] if urls else None
+
+
+def _resolve_attachment_image_url(messages: list[MessageSnippet]) -> str | None:
+    for url in _iter_image_attachment_urls(messages):
+        if is_discord_attachment_url(url):
+            local_url = download_discord_image_attachment(url)
+            if local_url:
+                return local_url
+        else:
+            return url
     return None
