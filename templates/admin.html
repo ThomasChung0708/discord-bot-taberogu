@@ -70,6 +70,14 @@
 <option value="">全部分類</option>
 </select>
 </label>
+<label for="visitStatusFilter">
+<span data-zh="探店狀態" data-ja="訪問ステータス">探店狀態</span>
+<select id="visitStatusFilter">
+<option value="" data-zh="全部狀態" data-ja="すべて">全部狀態</option>
+<option value="wishlist" data-zh="想去（口袋名單）" data-ja="行きたい">想去（口袋名單）</option>
+<option value="visited" data-zh="已吃過（踩點）" data-ja="訪問済">已吃過（踩點）</option>
+</select>
+</label>
 </div>
 <p id="count" class="status" role="status" aria-live="polite">
 </p>
@@ -110,6 +118,23 @@
 <label for="recommendedBy">
 <span data-zh="推薦者" data-ja="推薦者">推薦者</span>
 <input id="recommendedBy" >
+</label>
+<label for="visitStatusInput">
+<span data-zh="探店狀態" data-ja="訪問ステータス">探店狀態</span>
+<select id="visitStatusInput">
+<option value="wishlist" data-zh="想去（口袋名單）" data-ja="行きたい">想去（口袋名單）</option>
+<option value="visited" data-zh="已吃過（踩點）" data-ja="訪問済">已吃過（踩點）</option>
+</select>
+</label>
+<label for="tabelogStatusInput">
+<span data-zh="食べログ 狀態" data-ja="食べログ掲載状況">食べログ 狀態</span>
+<select id="tabelogStatusInput">
+<option value="open" data-zh="營業中" data-ja="営業中">營業中</option>
+<option value="closed" data-zh="閉店" data-ja="閉店">閉店</option>
+<option value="relocated" data-zh="搬遷" data-ja="移転">搬遷</option>
+<option value="paused" data-zh="暫停刊登" data-ja="掲載保留">暫停刊登</option>
+<option value="unknown" data-zh="未知" data-ja="不明">未知</option>
+</select>
 </label>
 <label for="keywordsInput">
 <span data-zh="標籤（逗號分隔）" data-ja="タグ（カンマ区切り）">標籤（逗號分隔）</span>
@@ -168,6 +193,16 @@
 <label for="googleMapsUrl">
 <span data-zh="Google Maps URL" data-ja="Google Maps URL">Google Maps URL</span>
 <input id="googleMapsUrl" type="url">
+</label>
+</div>
+<div class="form-grid">
+<label for="latitudeInput">
+<span data-zh="緯度（-90～90）" data-ja="緯度（-90～90）">緯度（-90～90）</span>
+<input id="latitudeInput" type="number" step="any" min="-90" max="90">
+</label>
+<label for="longitudeInput">
+<span data-zh="經度（-180～180）" data-ja="経度（-180～180）">經度（-180～180）</span>
+<input id="longitudeInput" type="number" step="any" min="-180" max="180">
 </label>
 </div>
 <label for="imageUrl">

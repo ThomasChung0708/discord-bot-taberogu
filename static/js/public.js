@@ -6,6 +6,29 @@
     N.fillSelect($('area'), t("全部地區", "すべてのエリア"), state.areas);
     N.fillSelect($('category'), t("全部分類", "すべてのジャンル"), state.categories);
   }
+  function statusBadges(shop, extraClass = '') {
+    const wrap = el('span', ['status-badges', extraClass].filter(Boolean).join(' '));
+    const visit = shop.visit_status === 'visited' ? 'visited' : 'wishlist';
+    const visitBadge = el(
+      'span',
+      `status-badge ${visit === 'visited' ? 'is-visited' : 'is-wishlist'}`,
+      visit === 'visited' ? t('已吃過', '訪問済') : t('想去', '行きたい')
+    );
+    visitBadge.dataset.visitStatus = visit;
+    wrap.append(visitBadge);
+    const tabelogLabels = {
+      closed: ['閉店', '閉店'],
+      relocated: ['搬遷', '移転'],
+      paused: ['暫停刊登', '掲載保留'],
+    };
+    const label = tabelogLabels[shop.tabelog_status];
+    if (label) {
+      const alertBadge = el('span', 'status-badge is-alert', t(label[0], label[1]));
+      alertBadge.dataset.tabelogStatus = shop.tabelog_status;
+      wrap.append(alertBadge);
+    }
+    return wrap;
+  }
   function prices(shop) {
     const div = el('span', 'row-prices price');
     if (!shop.lunch_budget_text && !shop.dinner_budget_text) {
@@ -26,14 +49,14 @@
     N.status($('listState'), state.shops.length ? '' : t("這一頁還沒有店家。試試其他關鍵字或清除篩選。", "該当するお店はありません。検索条件を変えてみてください。"));
     if (!state.shops.length) {
       const clear = el('button', '', t("清除搜尋條件", "検索条件をクリア")); clear.type = 'button';
-      clear.addEventListener('click', () => { $('keyword').value = ''; $('area').value = ''; $('category').value = ''; load(); }); $('listState').append(clear);
+      clear.addEventListener('click', () => { $('keyword').value = ''; $('area').value = ''; $('category').value = ''; $('visitStatus').value = ''; load(); }); $('listState').append(clear);
     }
     state.shops.forEach(shop => {
       const button = el('button', 'shop-row'); button.type = 'button'; button.dataset.testid = 'shop-open'; button.dataset.shopId = shop.id;
       button.setAttribute('aria-haspopup', 'dialog');
       const thumb = el('span', 'shop-thumb'); const img = N.image(shop, '', true);
       if (img) thumb.append(img); else { thumb.textContent = t("未附照片", "写真なし"); thumb.setAttribute('aria-hidden', 'true'); }
-      const info = el('span', 'shop-info'); info.append(el('span', 'shop-name', shop.name), el('span', 'meta', [shop.category, shop.area].filter(Boolean).join(" · ")));
+      const info = el('span', 'shop-info'); info.append(el('span', 'shop-name', shop.name), el('span', 'meta', [shop.category, shop.area].filter(Boolean).join(" · ")), statusBadges(shop));
       if (shop.recommended_by) info.append(el('span', 'meta', `${t("推薦", "推薦")} · ${shop.recommended_by}`));
       const notes = shop.comment_items || []; const note = notes.length ? notes[notes.length - 1].comment : shop.comments;
       if (note) info.append(el('span', 'row-note', note));
@@ -44,6 +67,7 @@
   async function load() {
     const version = ++listVersion; state.phase = 'loading'; renderList();
     const params = new URLSearchParams(); ['keyword','area','category'].forEach(key => { if ($(key).value.trim()) params.set(key, $(key).value.trim()); });
+    if ($('visitStatus').value.trim()) params.set('visit_status', $('visitStatus').value.trim());
     try {
       const data = await N.request(`/api/restaurants?${params}`);
       if (version !== listVersion) return;
@@ -60,7 +84,7 @@
     if (state.detailPhase === 'loading') { const p = el('div', 'state'); p.setAttribute('role', 'status'); N.status(p, t("讀取完整筆記…", "ノートを読み込み中…")); content.append(p); return; }
     if (state.detailPhase === 'error') { const p = el('div', 'state'); p.setAttribute('role', 'alert'); N.status(p, t("找不到店家或連線失敗，請重試。", "お店が見つからないか、接続に失敗しました。"), () => open(triggerId, trigger)); content.append(p); return; }
     const shop = state.detail; const img = N.image(shop, 'detail-image', false); if (img) content.prepend(img);
-    content.append(el('p', 'detail-meta meta', [shop.category, shop.area].filter(Boolean).join(" · ")), N.tags(shop));
+    content.append(el('p', 'detail-meta meta', [shop.category, shop.area].filter(Boolean).join(" · ")), statusBadges(shop, 'detail-badges'), N.tags(shop));
     const facts = el('dl', 'detail-facts');
     if (!shop.lunch_budget_text && !shop.dinner_budget_text) fact(facts, t("預算", "予算"), null, true);
     else { fact(facts, t("午餐", "ランチ"), shop.lunch_budget_text); fact(facts, t("晚餐", "ディナー"), shop.dinner_budget_text); }
@@ -109,6 +133,6 @@
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
   document.addEventListener('languagechange', () => { renderList(); if ($('shopDetail').open) renderDetail(); });
-  $('keyword').addEventListener('input', N.debounce(load)); ['area','category'].forEach(id => $(id).addEventListener('change', load));
+  $('keyword').addEventListener('input', N.debounce(load)); ['area','category','visitStatus'].forEach(id => $(id).addEventListener('change', load));
   const initial = new URLSearchParams(location.search).get('shop'); load(); if (initial) open(initial);
 })();

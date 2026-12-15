@@ -37,7 +37,16 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from db import Restaurant, RestaurantComment, RestaurantDB
+from db import (
+    Restaurant,
+    RestaurantComment,
+    RestaurantDB,
+    VALID_TABELOG_STATUSES,
+    VALID_VISIT_STATUSES,
+    _UNSET,
+    normalize_tabelog_status,
+    normalize_visit_status,
+)
 from extractor import fetch_tabelog_business_hours, fetch_tabelog_price_info
 from sheets_sync import read_restaurants_from_sheet, sync_restaurants_to_sheet
 from url_utils import sanitize_url, validate_url
@@ -126,6 +135,11 @@ class RestaurantPayload(BaseModel):
     dinner_budget_min: int | None = None
     dinner_budget_max: int | None = None
     business_hours_text: str | None = None
+    visit_status: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    tabelog_status: str | None = None
+    business_hours_json: str | None = None
 
     @field_validator("tabelog_url", "google_maps_url")
     @classmethod
@@ -200,6 +214,12 @@ def restaurant_to_dict(
         "price_updated_at": restaurant.price_updated_at,
         "business_hours_text": restaurant.business_hours_text,
         "business_hours_updated_at": restaurant.business_hours_updated_at,
+        "visit_status": restaurant.visit_status,
+        "latitude": restaurant.latitude,
+        "longitude": restaurant.longitude,
+        "business_hours_json": restaurant.business_hours_json,
+        "tabelog_status": restaurant.tabelog_status,
+        "tabelog_status_checked_at": restaurant.tabelog_status_checked_at,
     }
     if internal:
         return result
@@ -359,20 +379,49 @@ def admin_check(_: None = Depends(require_admin)) -> dict:
     return {"ok": True}
 
 
+def parse_visit_status_filter(visit_status: str | None) -> str | None:
+    """Validate optional visit_status query filter."""
+
+    if visit_status is None:
+        return None
+    key = visit_status.strip().lower()
+    if not key:
+        return None
+    if key not in VALID_VISIT_STATUSES:
+        raise HTTPException(status_code=400, detail="無效的探店狀態，只支援 wishlist 或 visited")
+    return key
+
+
 @app.get("/api/restaurants")
 def list_restaurants(
     keyword: str = "",
     area: str = "",
     category: str = "",
+    visit_status: str | None = None,
 ) -> dict:
-    """回傳餐廳列表，支援關鍵字、地區、分類篩選。"""
+    """回傳餐廳列表，支援關鍵字、地區、分類與探店狀態篩選。"""
 
-    return restaurant_list(keyword, area, category)
+    return restaurant_list(keyword, area, category, visit_status=visit_status)
 
 
-def restaurant_list(keyword: str, area: str, category: str, *, internal: bool = False) -> dict:
+def restaurant_list(
+    keyword: str,
+    area: str,
+    category: str,
+    visit_status: str | None = None,
+    *,
+    internal: bool = False,
+) -> dict:
     """Share list filters while keeping internal serialization explicit."""
-    restaurants = db.search(keyword, limit=200) if keyword.strip() else db.all()
+    normalized_visit = parse_visit_status_filter(visit_status)
+    if keyword.strip():
+        restaurants = db.search(keyword, limit=200, visit_status=normalized_visit)
+    else:
+        restaurants = db.all()
+        if normalized_visit:
+            restaurants = [
+                restaurant for restaurant in restaurants if restaurant.visit_status == normalized_visit
+            ]
     if area:
         restaurants = [restaurant for restaurant in restaurants if (restaurant.area or "") == area]
     if category:
@@ -394,10 +443,16 @@ def restaurant_list(keyword: str, area: str, category: str, *, internal: bool = 
 
 
 @app.get("/api/admin/restaurants")
-def admin_list_restaurants(response: Response, keyword: str = "", area: str = "", category: str = "",
-                           _: None = Depends(require_admin)) -> dict:
+def admin_list_restaurants(
+    response: Response,
+    keyword: str = "",
+    area: str = "",
+    category: str = "",
+    visit_status: str | None = None,
+    _: None = Depends(require_admin),
+) -> dict:
     response.headers["Cache-Control"] = "no-store"
-    return restaurant_list(keyword, area, category, internal=True)
+    return restaurant_list(keyword, area, category, visit_status=visit_status, internal=True)
 
 
 @app.get("/api/admin/restaurants/{restaurant_id}")
@@ -439,6 +494,43 @@ def update_restaurant(
 ) -> dict:
     """更新餐廳資料。"""
 
+    fields_set = payload.model_fields_set
+    visit_status_arg: str | object = _UNSET
+    if "visit_status" in fields_set and payload.visit_status is not None:
+        key = payload.visit_status.strip().lower()
+        if key not in VALID_VISIT_STATUSES:
+            raise HTTPException(status_code=400, detail="無效的探店狀態，只支援 wishlist 或 visited")
+        visit_status_arg = key
+
+    tabelog_status_arg: str | object = _UNSET
+    if "tabelog_status" in fields_set and payload.tabelog_status is not None:
+        key = payload.tabelog_status.strip().lower()
+        if key not in VALID_TABELOG_STATUSES:
+            raise HTTPException(status_code=400, detail="無效的食べログ狀態")
+        tabelog_status_arg = key
+
+    lat_arg: float | None | object = _UNSET
+    lng_arg: float | None | object = _UNSET
+    has_lat = "latitude" in fields_set
+    has_lng = "longitude" in fields_set
+    if has_lat or has_lng:
+        if has_lat != has_lng or (payload.latitude is None) != (payload.longitude is None):
+            raise HTTPException(status_code=400, detail="緯度與經度必須同時填寫或同時清空")
+        if payload.latitude is not None and payload.longitude is not None:
+            if not (math.isfinite(payload.latitude) and math.isfinite(payload.longitude)):
+                raise HTTPException(status_code=400, detail="緯度與經度必須為有效數值")
+            if not (-90.0 <= payload.latitude <= 90.0) or not (-180.0 <= payload.longitude <= 180.0):
+                raise HTTPException(status_code=400, detail="緯度須介於 -90 到 90，經度須介於 -180 到 180")
+            lat_arg = float(payload.latitude)
+            lng_arg = float(payload.longitude)
+        else:
+            lat_arg = None
+            lng_arg = None
+
+    business_hours_json_arg: str | None | object = (
+        payload.business_hours_json if "business_hours_json" in fields_set else _UNSET
+    )
+
     previous = db.get(restaurant_id)
     restaurant = db.update_restaurant(
         restaurant_id=restaurant_id,
@@ -460,6 +552,11 @@ def update_restaurant(
         business_hours_text=payload.business_hours_text,
         business_hours_updated_at="manual" if payload.business_hours_text else None,
         price_updated_at="manual",
+        visit_status=visit_status_arg,
+        latitude=lat_arg,
+        longitude=lng_arg,
+        tabelog_status=tabelog_status_arg,
+        business_hours_json=business_hours_json_arg,
     )
     if not restaurant:
         raise HTTPException(status_code=404, detail="找不到這間餐廳")
@@ -629,6 +726,21 @@ def import_sheet(_: None = Depends(require_admin)) -> dict:
             continue
         keywords = split_keywords(row.get("keywords", ""))
         category = row.get("category", "").strip() or "未分類"
+        raw_visit = row.get("visit_status", "").strip()
+        raw_tabelog_status = row.get("tabelog_status", "").strip()
+        raw_lat = parse_optional_float(row.get("latitude", ""))
+        raw_lng = parse_optional_float(row.get("longitude", ""))
+        if (
+            raw_lat is not None
+            and raw_lng is not None
+            and -90.0 <= raw_lat <= 90.0
+            and -180.0 <= raw_lng <= 180.0
+        ):
+            lat_arg: float | None | object = raw_lat
+            lng_arg: float | None | object = raw_lng
+        else:
+            lat_arg = _UNSET
+            lng_arg = _UNSET
         db.import_restaurant(
             restaurant_id=parse_optional_int(row.get("id", "")),
             name=name,
@@ -644,6 +756,10 @@ def import_sheet(_: None = Depends(require_admin)) -> dict:
             dinner_budget_text=row.get("dinner_budget", "").strip() or None,
             business_hours_text=row.get("business_hours", "").strip() or None,
             business_hours_updated_at="google-sheet" if row.get("business_hours", "").strip() else None,
+            visit_status=normalize_visit_status(raw_visit) if raw_visit else _UNSET,
+            latitude=lat_arg,
+            longitude=lng_arg,
+            tabelog_status=normalize_tabelog_status(raw_tabelog_status) if raw_tabelog_status else _UNSET,
         )
         imported += 1
     return {"ok": True, "imported": imported, "skipped": skipped}
@@ -787,6 +903,19 @@ def parse_optional_int(value: str) -> int | None:
 
     text = str(value).strip()
     return int(text) if text.isdigit() else None
+
+
+def parse_optional_float(value: str) -> float | None:
+    """Parse an optional finite float from a Sheet cell."""
+
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def split_keywords(value: str) -> list[str]:

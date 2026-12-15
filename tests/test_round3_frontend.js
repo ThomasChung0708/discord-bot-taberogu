@@ -17,11 +17,11 @@ function node(tag='div') {
 }
 async function testAdmin() {
   const nodes=new Map();
-  for(const match of fs.readFileSync('templates/admin.html','utf8').matchAll(/\bid="([^"]+)"/g))nodes.set(match[1],node());
+  for(const match of fs.readFileSync('templates/admin.html','utf8').matchAll(/\bid="([^"]+)"/g))nodes.set(match[1],Object.assign(node(),{id:match[1]}));
   for(const element of nodes.values()){let value='';Object.defineProperty(element,'value',{get:()=>value,set:next=>{value=String(next);}});}
   const get=id=>{assert(nodes.has(id),`Unknown node ${id}`);return nodes.get(id);};
   const submit=node('button');get('editorForm').submit=submit;
-  const inputIds=['name','categoryInput','areaInput','recommendedBy','keywordsInput','lunchBudget','dinnerBudget','lunchMin','lunchMax','dinnerMin','dinnerMax','businessHours','tabelogUrl','googleMapsUrl','imageUrl','imageFile','comments','newComment'];
+  const inputIds=['name','categoryInput','areaInput','recommendedBy','visitStatusInput','tabelogStatusInput','keywordsInput','lunchBudget','dinnerBudget','lunchMin','lunchMax','dinnerMin','dinnerMax','businessHours','tabelogUrl','googleMapsUrl','latitudeInput','longitudeInput','imageUrl','imageFile','comments','newComment'];
   get('editorForm').elements=[...inputIds.map(get),submit];
   const legacy='  legacy\nsecond line\n\n  ';
   const first={id:1,name:'喫茶',category:'咖啡',area:'京都',comments:legacy,tags:['喫茶'],keywords:['喫茶'],comment_items:[{comment:'formal',created_by:'Admin',created_at:'2026-11-21'}],lunch_budget_min:0};
@@ -56,7 +56,7 @@ async function testAdmin() {
   await fire(get('editorForm'),'submit',{submitter:submit});
   assert(pendingPut,'PUT starts');assert(get('name').disabled&&get('newComment').disabled,'Pending mutation locks fields');
   const put=requests.find(row=>row.options.method==='PUT');const payload=JSON.parse(put.options.body);
-  assert(!Object.hasOwn(payload,'comments'),'Editor PUT omits legacy comments');assert.equal(payload.name,'Updated');assert.equal(payload.lunch_budget_min,0);
+  assert(!Object.hasOwn(payload,'comments'),'Editor PUT omits legacy comments');assert.equal(payload.name,'Updated');assert.equal(payload.lunch_budget_min,0);assert.equal(payload.visit_status,'wishlist');assert.equal(payload.tabelog_status,'open');assert.equal(payload.latitude,null);assert.equal(payload.longitude,null);
   pendingPut();await settle();
   assert.equal(get('newComment').value,'unfinished note','Saving fields preserves comment draft');assert.equal(get('imageFile').files.length,1,'Saving fields preserves selected file');
   assert(!get('name').disabled,'Controls restored after success');assert.equal(first.comment_items.length,1,'Save preserves formal comments');
@@ -65,7 +65,23 @@ async function testAdmin() {
   await fire(get('editorForm'),'submit',{submitter:submit});assert.equal(requests.filter(row=>row.options.method==='PUT').length,count,'Invalid budget range never submits');
   assert(get('lunchMax').validationMessage,'Invalid range explains correction');
   await fire(get('restaurantList').children[0],'click');assert.equal(get('lunchMax').validationMessage,'','Switching shops clears stale validity');
-  console.log('PASS admin: draft guards, omitted legacy payload, zero budget, slow-save lock, draft retention and range validation');
+  get('latitudeInput').value='35.6895';get('longitudeInput').value='';
+  await fire(get('editorForm'),'submit',{submitter:submit});assert.equal(requests.filter(row=>row.options.method==='PUT').length,count,'Half-filled coordinates never submit');
+  assert(get('longitudeInput').validationMessage,'Missing longitude explains paired requirement');
+  await fire(get('editorForm'),'input',{target:get('longitudeInput')});assert.equal(get('longitudeInput').validationMessage,'','Input clears coordinate validity');
+  get('latitudeInput').value='95';get('longitudeInput').value='139.6917';
+  await fire(get('editorForm'),'submit',{submitter:submit});assert.equal(requests.filter(row=>row.options.method==='PUT').length,count,'Out-of-range latitude never submits');
+  assert(get('latitudeInput').validationMessage,'Out-of-range latitude sets validity');
+  get('visitStatusInput').value='visited';get('tabelogStatusInput').value='relocated';get('latitudeInput').value='35.6895';get('longitudeInput').value='139.6917';
+  await fire(get('editorForm'),'submit',{submitter:submit});
+  assert.equal(requests.filter(row=>row.options.method==='PUT').length,count+1,'Valid status and paired coordinates submit');
+  const secondPut=JSON.parse(requests.filter(row=>row.options.method==='PUT').at(-1).options.body);
+  assert.equal(secondPut.visit_status,'visited');assert.equal(secondPut.tabelog_status,'relocated');
+  assert.equal(secondPut.latitude,35.6895);assert.equal(secondPut.longitude,139.6917);
+  pendingPut();await settle();
+  get('visitStatusFilter').value='visited';await fire(get('visitStatusFilter'),'change');
+  assert(requests.at(-1).url.includes('visit_status=visited'),'Admin visit status filter sends query param');
+  console.log('PASS admin: draft guards, omitted legacy payload, zero budget, slow-save lock, draft retention, range and coordinate/status validation');
 }
 
 function sharedContext(nodes=new Map()) {
@@ -133,10 +149,13 @@ async function testPublic() {
   }
   N.comments(metadata,[comment],true);
   assert.equal(text(metadata.children[0].children[0]),'Private creator · 2026-11-21','Admin retains creator');
-  const shops=[{id:1,name:'No budgets'},{id:2,name:'Lunch',lunch_budget_text:'￥1,000'},
-    {id:3,name:'Dinner',dinner_budget_text:'￥2,000'},
-    {id:4,name:'Both',lunch_budget_text:'￥3,000',dinner_budget_text:'￥4,000'}];
+  const shops=[{id:1,name:'No budgets',visit_status:'wishlist',tabelog_status:'open'},
+    {id:2,name:'Lunch',lunch_budget_text:'￥1,000',visit_status:'visited',tabelog_status:'closed'},
+    {id:3,name:'Dinner',dinner_budget_text:'￥2,000',visit_status:'wishlist',tabelog_status:'open'},
+    {id:4,name:'Both',lunch_budget_text:'￥3,000',dinner_budget_text:'￥4,000',visit_status:'visited',tabelog_status:'open'}];
+  const publicUrls=[];
   N.request=async url=>{
+    publicUrls.push(url);
     if(url.startsWith('/api/restaurants?'))return {restaurants:shops,areas:[],categories:[]};
     if(url.endsWith('/comments'))return {comments:[comment]};
     return shops.find(shop=>String(shop.id)===url.split('/').pop());
@@ -152,11 +171,17 @@ async function testPublic() {
   assert.equal(text(prices[1]),'午餐￥1,000晚餐未記錄');
   assert.equal(text(prices[2]),'午餐未記錄晚餐￥2,000');
   assert.equal(text(prices[3]),'午餐￥3,000晚餐￥4,000');
+  assert(text(rows[0].children[1]).includes('想去'),'Wishlist badge renders inside shop info');
+  assert(text(rows[1].children[1]).includes('已吃過'),'Visited badge renders inside shop info');
+  assert(text(rows[1].children[1]).includes('閉店'),'Closed Tabelog badge renders inside shop info');
   rows[0].handlers.click[0]();await settle();
   const facts=get('detailContent').children.find(child=>child.tagName==='DL');
   assert.equal(facts.children.length,3,'Missing detail budgets share one fact with hours and recommender');
   assert.equal(text(facts.children[0]),'預算未記錄');
-  console.log('PASS public: date-only comments, admin creators, single missing-budget line, recorded budgets and detail');
+  assert(text(get('detailContent')).includes('想去'),'Detail modal renders visit status outside detail-facts');
+  get('visitStatus').value='visited';for(const fn of get('visitStatus').handlers.change||[])fn();await settle();
+  assert(publicUrls.at(-1).includes('visit_status=visited'),'Public visitStatus filter sends query param');
+  console.log('PASS public: date-only comments, admin creators, single missing-budget line, recorded budgets, status badges and detail');
 }
 (async()=>{await testAdmin();await testShared();await testPublic();})().catch(error=>{console.error(error);process.exitCode=1;});
 

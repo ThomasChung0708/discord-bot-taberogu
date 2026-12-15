@@ -4,11 +4,14 @@
   let listVersion=0, selectionVersion=0;
   const fields = {
     name:'name', categoryInput:'category', areaInput:'area', recommendedBy:'recommended_by',
+    visitStatusInput:'visit_status', tabelogStatusInput:'tabelog_status',
     lunchBudget:'lunch_budget_text', dinnerBudget:'dinner_budget_text', lunchMin:'lunch_budget_min', lunchMax:'lunch_budget_max',
     dinnerMin:'dinner_budget_min', dinnerMax:'dinner_budget_max', businessHours:'business_hours_text',
-    tabelogUrl:'tabelog_url', googleMapsUrl:'google_maps_url', imageUrl:'image_url'
+    tabelogUrl:'tabelog_url', googleMapsUrl:'google_maps_url',
+    latitudeInput:'latitude', longitudeInput:'longitude',
+    imageUrl:'image_url'
   };
-  const numeric = new Set(['lunchMin','lunchMax','dinnerMin','dinnerMax']);
+  const numeric = new Set(['lunchMin','lunchMax','dinnerMin','dinnerMax','latitudeInput','longitudeInput']);
   const workbench = document.querySelector('.workbench');
   function message(text, error=false, node=$('message')) { node.textContent=text; node.classList.toggle('error',error); }
   function hasDrafts() { return state.dirty || Boolean($('newComment').value.trim()) || Boolean($('imageFile').files.length); }
@@ -34,13 +37,15 @@
     state.shops.forEach(shop=>{
       const row=el('button','admin-row'); row.type='button'; row.dataset.testid='admin-open'; row.dataset.shopId=shop.id;
       row.setAttribute('aria-pressed',String(shop.id===state.selected?.id));
-      row.append(el('strong','',shop.name),el('span','meta',[shop.area,shop.category].filter(Boolean).join(' · ')));
+      const visitLabel=shop.visit_status==='visited'?t('已吃過','訪問済'):t('想去','行きたい');
+      row.append(el('strong','',shop.name),el('span','meta',[shop.area,shop.category,visitLabel].filter(Boolean).join(' · ')));
       row.addEventListener('click',()=>select(shop.id)); $('restaurantList').append(row);
     });
   }
   async function load() {
     const version=++listVersion; state.phase='loading'; renderList();
     const params=new URLSearchParams(); ['keyword','area','category'].forEach(key=>{if($(key).value.trim()) params.set(key,$(key).value.trim());});
+    if($('visitStatusFilter').value.trim()) params.set('visit_status',$('visitStatusFilter').value.trim());
     try {
       const data=await N.request(`/api/admin/restaurants?${params}`); if(version!==listVersion)return;
       state.shops=data.restaurants.sort((a,b)=>a.id-b.id); state.areas=data.areas; state.categories=data.categories; state.phase='ready';
@@ -58,9 +63,16 @@
     $('legacySection').hidden=!state.selected.comments;
     $('comments').value=state.selected.comments ?? '';
   }
+  function clearValidity() {
+    ['lunchMax','dinnerMax','latitudeInput','longitudeInput'].forEach(id=>$(id).setCustomValidity(''));
+  }
   function fillEditor(shop, preserveDrafts=false) {
-    state.selected=shop; state.dirty=false; $('lunchMax').setCustomValidity(''); $('dinnerMax').setCustomValidity('');
-    Object.entries(fields).forEach(([id,key])=>{$(id).value=shop[key]??'';});
+    state.selected=shop; state.dirty=false; clearValidity();
+    Object.entries(fields).forEach(([id,key])=>{
+      if(id==='visitStatusInput') $(id).value=shop[key]||'wishlist';
+      else if(id==='tabelogStatusInput') $(id).value=shop[key]||'open';
+      else $(id).value=shop[key]??'';
+    });
     $('keywordsInput').value=(shop.tags?.length?shop.tags:shop.keywords||[]).join(', ');
     if(!preserveDrafts){$('newComment').value=''; $('imageFile').value='';}
     $('editorForm').hidden=false; $('empty').hidden=true;
@@ -76,7 +88,7 @@
     catch(error){ message(error.message,true); $('empty').hidden=false; }
     finally { state.busy=false; }
   }
-  function clear() { ++selectionVersion; state.selected=null; state.dirty=false; $('lunchMax').setCustomValidity(''); $('dinnerMax').setCustomValidity(''); $('newComment').value=''; $('imageFile').value=''; $('editorForm').hidden=true; $('empty').hidden=false; workbench.classList.remove('is-editing'); $('editorTitle').textContent=t('選擇店家','お店を選択'); message(''); renderList(); }
+  function clear() { ++selectionVersion; state.selected=null; state.dirty=false; clearValidity(); $('newComment').value=''; $('imageFile').value=''; $('editorForm').hidden=true; $('empty').hidden=false; workbench.classList.remove('is-editing'); $('editorTitle').textContent=t('選擇店家','お店を選択'); message(''); renderList(); }
   function editorPayload() {
     // Omit legacy comments so saving cannot overwrite notes appended since this shop was loaded.
     const payload={keywords:[],tags:[]};
@@ -89,16 +101,36 @@
     return payload;
   }
   $('editorForm').addEventListener('input',event=>{
-    if(numeric.has(event.target.id)){$('lunchMax').setCustomValidity('');$('dinnerMax').setCustomValidity('');}
+    if(numeric.has(event.target.id)) clearValidity();
     if(event.target.id!=='newComment' && event.target.id!=='imageFile')state.dirty=true;
+  });
+  $('editorForm').addEventListener('change',event=>{
+    if(event.target.id==='visitStatusInput' || event.target.id==='tabelogStatusInput')state.dirty=true;
   });
   $('editorForm').addEventListener('submit',event=>{
     event.preventDefault(); if(!state.selected || state.busy)return;
+    clearValidity();
     for(const [min,max] of [['lunchMin','lunchMax'],['dinnerMin','dinnerMax']]){
-      $(max).setCustomValidity('');
       if($(min).value!=='' && $(max).value!=='' && Number($(min).value)>Number($(max).value)){
         $(max).setCustomValidity(t('最高預算不能低於最低預算。','上限は下限以上にしてください。'));
         $(max).reportValidity(); return;
+      }
+    }
+    const latRaw=$('latitudeInput').value.trim(), lngRaw=$('longitudeInput').value.trim();
+    if((latRaw==='')!==(lngRaw==='')){
+      const missing=latRaw===''?$('latitudeInput'):$('longitudeInput');
+      missing.setCustomValidity(t('緯度與經度必須同時填寫或同時清空。','緯度と経度は両方入力するか、両方空にしてください。'));
+      missing.reportValidity(); return;
+    }
+    if(latRaw!=='' && lngRaw!==''){
+      const lat=Number(latRaw), lng=Number(lngRaw);
+      if(!Number.isFinite(lat) || lat<-90 || lat>90){
+        $('latitudeInput').setCustomValidity(t('緯度須介於 -90 到 90 之間。','緯度は -90 から 90 の範囲で入力してください。'));
+        $('latitudeInput').reportValidity(); return;
+      }
+      if(!Number.isFinite(lng) || lng<-180 || lng>180){
+        $('longitudeInput').setCustomValidity(t('經度須介於 -180 到 180 之間。','経度は -180 から 180 の範囲で入力してください。'));
+        $('longitudeInput').reportValidity(); return;
       }
     }
     run(event.submitter || $('editorForm').querySelector('button[type=submit]'),async()=>{
@@ -179,7 +211,7 @@
   $('backToList').addEventListener('click',()=>{if(state.busy||!discard())return;const id=state.selected?.id;clear();const row=Array.from(document.querySelectorAll('[data-testid="admin-open"]')).find(node=>node.dataset.shopId===String(id));(row||$('keyword')).focus();});
   $('reload').addEventListener('click',()=>{if(state.busy||!discard())return;clear();load();});
   $('logoutButton').addEventListener('click',()=>{if(!discard())return;run($('logoutButton'),async()=>{await N.request('/api/admin/logout',N.json('POST'));location.replace('/admin');},$('maintenanceStatus'));});
-  $('keyword').addEventListener('input',N.debounce(load)); ['area','category'].forEach(id=>$(id).addEventListener('change',load));
+  $('keyword').addEventListener('input',N.debounce(load)); ['area','category','visitStatusFilter'].forEach(id=>$(id).addEventListener('change',load));
   document.addEventListener('languagechange',()=>{renderList();renderNotes();if(!state.selected)$('editorTitle').textContent=t('選擇店家','お店を選択');});
   window.addEventListener('beforeunload',event=>{if(hasDrafts()||state.busy){event.preventDefault();event.returnValue='';}});
   load();
