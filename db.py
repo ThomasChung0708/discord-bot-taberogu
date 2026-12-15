@@ -23,6 +23,7 @@ from pathlib import Path
 from collections.abc import Iterator
 from typing import Iterable
 
+from hours_parser import serialize_business_hours
 from url_utils import validate_url
 
 
@@ -307,6 +308,7 @@ class RestaurantDB:
                 """
             )
             self._migrate_comments_and_tags(conn)
+            self._backfill_business_hours_json(conn)
 
     def _ensure_column(self, conn: sqlite3.Connection, name: str, definition: str) -> None:
         """舊 DB 升級用：缺欄位時自動 ALTER TABLE 加上。"""
@@ -354,6 +356,26 @@ class RestaurantDB:
                     VALUES (?, ?)
                     """,
                     (restaurant_id, tag),
+                )
+
+    def _backfill_business_hours_json(self, conn: sqlite3.Connection) -> None:
+        """Backfill structured business_hours_json for rows with raw hours text."""
+
+        rows = conn.execute(
+            """
+            SELECT id, business_hours_text
+            FROM restaurants
+            WHERE business_hours_text IS NOT NULL
+              AND trim(business_hours_text) != ''
+              AND business_hours_json IS NULL
+            """
+        ).fetchall()
+        for row in rows:
+            hours_json = serialize_business_hours(row["business_hours_text"])
+            if hours_json is not None:
+                conn.execute(
+                    "UPDATE restaurants SET business_hours_json = ? WHERE id = ?",
+                    (hours_json, int(row["id"])),
                 )
 
     def _append_comment_row(
@@ -443,11 +465,18 @@ class RestaurantDB:
         normalized_visit = normalize_visit_status(visit_status)
         normalized_tabelog_status = normalize_tabelog_status(tabelog_status)
         lat, lng = _normalize_coordinates(latitude, longitude)
+        clean_hours_text = (
+            business_hours_text.strip()
+            if business_hours_text and business_hours_text.strip()
+            else None
+        )
         clean_hours_json = (
             business_hours_json.strip()
             if isinstance(business_hours_json, str) and business_hours_json.strip()
             else None
         )
+        if clean_hours_json is None and clean_hours_text is not None:
+            clean_hours_json = serialize_business_hours(clean_hours_text)
         clean_checked_at = (
             tabelog_status_checked_at.strip()
             if isinstance(tabelog_status_checked_at, str) and tabelog_status_checked_at.strip()
@@ -532,7 +561,7 @@ class RestaurantDB:
                     dinner_budget_min,
                     dinner_budget_max,
                     price_updated_at,
-                    business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+                    clean_hours_text,
                     business_hours_updated_at,
                     normalized_visit,
                     lat,
@@ -743,6 +772,11 @@ class RestaurantDB:
             raise ValueError("latitude and longitude must be provided together")
         if latitude is not _UNSET:
             lat, lng = _normalize_coordinates(latitude, longitude)  # type: ignore[arg-type]
+        clean_hours_text = (
+            business_hours_text.strip()
+            if business_hours_text and business_hours_text.strip()
+            else None
+        )
         clean_keywords = clean_keyword_list(keywords, name=name, category=category, area=area)
         set_clauses = [
             "name = ?",
@@ -781,7 +815,7 @@ class RestaurantDB:
             dinner_budget_min,
             dinner_budget_max,
             price_updated_at,
-            business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+            clean_hours_text,
             business_hours_updated_at,
         ]
         if visit_status is not _UNSET:
@@ -798,6 +832,15 @@ class RestaurantDB:
                 business_hours_json.strip()
                 if isinstance(business_hours_json, str) and business_hours_json.strip()
                 else None
+            )
+        elif clean_hours_text is not None:
+            set_clauses.append("business_hours_json = ?")
+            params.append(serialize_business_hours(clean_hours_text))
+        else:
+            set_clauses.append(
+                "business_hours_json = CASE "
+                "WHEN business_hours_text IS NOT NULL AND trim(business_hours_text) != '' "
+                "THEN NULL ELSE business_hours_json END"
             )
         if tabelog_status is not _UNSET:
             set_clauses.append("tabelog_status = ?")
@@ -869,6 +912,26 @@ class RestaurantDB:
         lng: float | None = None
         if latitude is not _UNSET:
             lat, lng = _normalize_coordinates(latitude, longitude)  # type: ignore[arg-type]
+        clean_hours_text = (
+            business_hours_text.strip()
+            if business_hours_text and business_hours_text.strip()
+            else None
+        )
+        if business_hours_json is _UNSET:
+            computed_hours_json = (
+                serialize_business_hours(clean_hours_text) if clean_hours_text is not None else None
+            )
+        else:
+            explicit_hours_json = (
+                business_hours_json.strip()
+                if isinstance(business_hours_json, str) and business_hours_json.strip()
+                else None
+            )
+            computed_hours_json = (
+                explicit_hours_json
+                if explicit_hours_json is not None
+                else (serialize_business_hours(clean_hours_text) if clean_hours_text is not None else None)
+            )
         clean_keywords = clean_keyword_list(keywords, name=name, category=category, area=area)
         with self.session() as conn:
             existing = None
@@ -920,7 +983,7 @@ class RestaurantDB:
                     dinner_budget_min,
                     dinner_budget_max,
                     price_updated_at,
-                    business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+                    clean_hours_text,
                     business_hours_updated_at,
                 ]
                 if visit_status is not _UNSET:
@@ -933,11 +996,10 @@ class RestaurantDB:
                     params.append(lng)
                 if business_hours_json is not _UNSET:
                     set_clauses.append("business_hours_json = COALESCE(?, business_hours_json)")
-                    params.append(
-                        business_hours_json.strip()
-                        if isinstance(business_hours_json, str) and business_hours_json.strip()
-                        else None
-                    )
+                    params.append(computed_hours_json)
+                elif clean_hours_text is not None:
+                    set_clauses.append("business_hours_json = ?")
+                    params.append(computed_hours_json)
                 if tabelog_status is not _UNSET:
                     set_clauses.append("tabelog_status = ?")
                     params.append(normalize_tabelog_status(tabelog_status))  # type: ignore[arg-type]
@@ -988,18 +1050,12 @@ class RestaurantDB:
                     dinner_budget_min,
                     dinner_budget_max,
                     price_updated_at,
-                    business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+                    clean_hours_text,
                     business_hours_updated_at,
                     normalize_visit_status(visit_status) if visit_status is not _UNSET else "wishlist",  # type: ignore[arg-type]
                     lat,
                     lng,
-                    (
-                        business_hours_json.strip()
-                        if business_hours_json is not _UNSET
-                        and isinstance(business_hours_json, str)
-                        and business_hours_json.strip()
-                        else None
-                    ),
+                    computed_hours_json,
                     normalize_tabelog_status(tabelog_status) if tabelog_status is not _UNSET else "open",  # type: ignore[arg-type]
                     (
                         tabelog_status_checked_at.strip()
@@ -1082,17 +1138,25 @@ class RestaurantDB:
     ) -> Restaurant | None:
         """更新一間餐廳的營業時間。"""
 
+        clean_hours_text = (
+            business_hours_text.strip()
+            if business_hours_text and business_hours_text.strip()
+            else None
+        )
+        hours_json = serialize_business_hours(clean_hours_text) if clean_hours_text else None
         with self.session() as conn:
             cur = conn.execute(
                 """
                 UPDATE restaurants
                 SET business_hours_text = ?,
-                    business_hours_updated_at = ?
+                    business_hours_updated_at = ?,
+                    business_hours_json = ?
                 WHERE id = ?
                 """,
                 (
-                    business_hours_text.strip() if business_hours_text and business_hours_text.strip() else None,
+                    clean_hours_text,
                     business_hours_updated_at,
+                    hours_json,
                     restaurant_id,
                 ),
             )

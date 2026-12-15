@@ -27,6 +27,20 @@
       alertBadge.dataset.tabelogStatus = shop.tabelog_status;
       wrap.append(alertBadge);
     }
+    if (shop.is_open_now === true) {
+      const openBadge = el('span', 'status-badge is-open', t('營業中', '営業中'));
+      openBadge.dataset.openNow = 'true';
+      wrap.append(openBadge);
+    } else if (shop.is_open_now === false && shop.tabelog_status !== 'closed') {
+      const closedNowBadge = el('span', 'status-badge is-closed-now', t('休息中', '営業時間外'));
+      closedNowBadge.dataset.openNow = 'false';
+      wrap.append(closedNowBadge);
+    }
+    if (shop.is_open_sunday === true) {
+      const sundayBadge = el('span', 'status-badge is-sunday', t('週日有開', '日曜営業'));
+      sundayBadge.dataset.openSunday = 'true';
+      wrap.append(sundayBadge);
+    }
     return wrap;
   }
   function prices(shop) {
@@ -49,7 +63,7 @@
     N.status($('listState'), state.shops.length ? '' : t("這一頁還沒有店家。試試其他關鍵字或清除篩選。", "該当するお店はありません。検索条件を変えてみてください。"));
     if (!state.shops.length) {
       const clear = el('button', '', t("清除搜尋條件", "検索条件をクリア")); clear.type = 'button';
-      clear.addEventListener('click', () => { $('keyword').value = ''; $('area').value = ''; $('category').value = ''; $('visitStatus').value = ''; load(); }); $('listState').append(clear);
+      clear.addEventListener('click', () => { $('keyword').value = ''; $('area').value = ''; $('category').value = ''; $('visitStatus').value = ''; $('openNow').checked = false; $('openSunday').checked = false; load(); }); $('listState').append(clear);
     }
     state.shops.forEach(shop => {
       const button = el('button', 'shop-row'); button.type = 'button'; button.dataset.testid = 'shop-open'; button.dataset.shopId = shop.id;
@@ -68,6 +82,8 @@
     const version = ++listVersion; state.phase = 'loading'; renderList();
     const params = new URLSearchParams(); ['keyword','area','category'].forEach(key => { if ($(key).value.trim()) params.set(key, $(key).value.trim()); });
     if ($('visitStatus').value.trim()) params.set('visit_status', $('visitStatus').value.trim());
+    if ($('openNow').checked) params.set('open_now', '1');
+    if ($('openSunday').checked) params.set('open_sunday', '1');
     try {
       const data = await N.request(`/api/restaurants?${params}`);
       if (version !== listVersion) return;
@@ -133,6 +149,6 @@
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
   document.addEventListener('languagechange', () => { renderList(); if ($('shopDetail').open) renderDetail(); });
-  $('keyword').addEventListener('input', N.debounce(load)); ['area','category','visitStatus'].forEach(id => $(id).addEventListener('change', load));
+  $('keyword').addEventListener('input', N.debounce(load)); ['area','category','visitStatus','openNow','openSunday'].forEach(id => $(id).addEventListener('change', load));
   const initial = new URLSearchParams(location.search).get('shop'); load(); if (initial) open(initial);
 })();

@@ -27,7 +27,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -47,7 +47,19 @@ from db import (
     normalize_tabelog_status,
     normalize_visit_status,
 )
-from extractor import fetch_tabelog_business_hours, fetch_tabelog_price_info
+from extractor import (
+    check_tabelog_status,
+    extract_coordinates_from_google_maps_url,
+    fetch_tabelog_business_hours,
+    fetch_tabelog_coordinates,
+    fetch_tabelog_price_info,
+)
+from hours_parser import (
+    TOKYO_TZ,
+    deserialize_business_hours,
+    is_open_at,
+    is_open_on_sunday,
+)
 from sheets_sync import read_restaurants_from_sheet, sync_restaurants_to_sheet
 from url_utils import sanitize_url, validate_url
 
@@ -179,6 +191,12 @@ def comment_to_dict(comment, *, internal: bool = False) -> dict:
     return public_fields(result)
 
 
+def current_tokyo_now() -> datetime:
+    """Return the current Asia/Tokyo timestamp (patchable in tests)."""
+
+    return datetime.now(TOKYO_TZ)
+
+
 def restaurant_to_dict(
     restaurant: Restaurant,
     *,
@@ -188,6 +206,16 @@ def restaurant_to_dict(
     """把 dataclass 轉成 JSON-friendly dict。"""
 
     comments = db.comments_for(restaurant.id) if preloaded_comments is None else preloaded_comments
+    if restaurant.tabelog_status == "closed":
+        open_now_flag: bool | None = False
+        open_sunday_flag: bool | None = False
+    else:
+        schedule = deserialize_business_hours(
+            restaurant.business_hours_json,
+            restaurant.business_hours_text,
+        )
+        open_now_flag = is_open_at(schedule, current_tokyo_now())
+        open_sunday_flag = is_open_on_sunday(schedule)
     result = {
         "id": restaurant.id,
         "name": restaurant.name,
@@ -220,6 +248,8 @@ def restaurant_to_dict(
         "business_hours_json": restaurant.business_hours_json,
         "tabelog_status": restaurant.tabelog_status,
         "tabelog_status_checked_at": restaurant.tabelog_status_checked_at,
+        "is_open_now": open_now_flag,
+        "is_open_sunday": open_sunday_flag,
     }
     if internal:
         return result
@@ -398,10 +428,19 @@ def list_restaurants(
     area: str = "",
     category: str = "",
     visit_status: str | None = None,
+    open_now: bool = False,
+    open_sunday: bool = False,
 ) -> dict:
-    """回傳餐廳列表，支援關鍵字、地區、分類與探店狀態篩選。"""
+    """回傳餐廳列表，支援關鍵字、地區、分類、探店狀態與營業時段篩選。"""
 
-    return restaurant_list(keyword, area, category, visit_status=visit_status)
+    return restaurant_list(
+        keyword,
+        area,
+        category,
+        visit_status=visit_status,
+        open_now=open_now,
+        open_sunday=open_sunday,
+    )
 
 
 def restaurant_list(
@@ -409,6 +448,8 @@ def restaurant_list(
     area: str,
     category: str,
     visit_status: str | None = None,
+    open_now: bool = False,
+    open_sunday: bool = False,
     *,
     internal: bool = False,
 ) -> dict:
@@ -427,15 +468,20 @@ def restaurant_list(
     if category:
         restaurants = [restaurant for restaurant in restaurants if restaurant.category == category]
     comments_by_id = db.comments_for_many(restaurant.id for restaurant in restaurants)
+    items = [
+        restaurant_to_dict(
+            restaurant,
+            internal=internal,
+            preloaded_comments=comments_by_id.get(restaurant.id, []),
+        )
+        for restaurant in restaurants
+    ]
+    if open_now:
+        items = [item for item in items if item["is_open_now"] is True]
+    if open_sunday:
+        items = [item for item in items if item["is_open_sunday"] is True]
     return {
-        "restaurants": [
-            restaurant_to_dict(
-                restaurant,
-                internal=internal,
-                preloaded_comments=comments_by_id.get(restaurant.id, []),
-            )
-            for restaurant in restaurants
-        ],
+        "restaurants": items,
         "areas": db.areas(),
         "categories": db.categories(),
         "tags": db.all_tags(),
@@ -449,10 +495,20 @@ def admin_list_restaurants(
     area: str = "",
     category: str = "",
     visit_status: str | None = None,
+    open_now: bool = False,
+    open_sunday: bool = False,
     _: None = Depends(require_admin),
 ) -> dict:
     response.headers["Cache-Control"] = "no-store"
-    return restaurant_list(keyword, area, category, visit_status=visit_status, internal=True)
+    return restaurant_list(
+        keyword,
+        area,
+        category,
+        visit_status=visit_status,
+        open_now=open_now,
+        open_sunday=open_sunday,
+        internal=True,
+    )
 
 
 @app.get("/api/admin/restaurants/{restaurant_id}")
@@ -810,33 +866,146 @@ def enrich_prices(payload: EnrichPricesPayload, _: None = Depends(require_admin)
     }
 
 
+def _resolve_missing_coordinates(restaurant: Restaurant) -> tuple[float, float] | None:
+    """Best-effort coordinate backfill from Google Maps URL then Tabelog page."""
+
+    if restaurant.latitude is not None and restaurant.longitude is not None:
+        return None
+    try:
+        coords = extract_coordinates_from_google_maps_url(restaurant.google_maps_url)
+    except Exception:
+        coords = None
+    if coords is not None:
+        return coords
+    try:
+        return fetch_tabelog_coordinates(restaurant.tabelog_url)
+    except Exception:
+        return None
+
+
 @app.post("/api/enrich-hours")
 def enrich_hours(payload: EnrichPricesPayload, _: None = Depends(require_admin)) -> dict:
-    """Fetch missing business hours from saved Tabelog URLs."""
+    """Fetch missing business hours from saved Tabelog URLs and backfill missing coordinates."""
 
     restaurants = db.restaurants_missing_business_hours(limit=payload.limit)
     updated: list[str] = []
     not_found: list[str] = []
+    coords_updated = 0
     for restaurant in restaurants:
         hours = fetch_tabelog_business_hours(restaurant.tabelog_url)
+        current = restaurant
         if not hours.business_hours_updated_at:
             not_found.append(restaurant.name)
-            continue
-        db.update_business_hours(
-            restaurant_id=restaurant.id,
-            business_hours_text=hours.business_hours_text,
-            business_hours_updated_at=hours.business_hours_updated_at,
-        )
-        first_line = (hours.business_hours_text or "").splitlines()[0] if hours.business_hours_text else "-"
-        updated.append(f"ID {restaurant.id}: {restaurant.name} {first_line}")
+        else:
+            refreshed = db.update_business_hours(
+                restaurant_id=restaurant.id,
+                business_hours_text=hours.business_hours_text,
+                business_hours_updated_at=hours.business_hours_updated_at,
+            )
+            if refreshed is not None:
+                current = refreshed
+            first_line = (hours.business_hours_text or "").splitlines()[0] if hours.business_hours_text else "-"
+            updated.append(f"ID {restaurant.id}: {restaurant.name} {first_line}")
+
+        coords = _resolve_missing_coordinates(current)
+        if coords is not None:
+            db.update_restaurant(
+                restaurant_id=current.id,
+                name=current.name,
+                category=current.category,
+                area=current.area,
+                tabelog_url=current.tabelog_url,
+                google_maps_url=current.google_maps_url,
+                image_url=current.image_url,
+                recommended_by=current.recommended_by,
+                comments=None,
+                keywords=current.tags or current.keywords,
+                business_hours_text=current.business_hours_text,
+                business_hours_json=current.business_hours_json,
+                latitude=coords[0],
+                longitude=coords[1],
+            )
+            coords_updated += 1
 
     return {
         "ok": True,
         "checked": len(restaurants),
         "updated": len(updated),
         "not_found": len(not_found),
+        "coords_updated": coords_updated,
         "updated_items": updated[:10],
         "not_found_items": not_found[:10],
+    }
+
+
+@app.post("/api/patrol-tabelog")
+def patrol_tabelog(
+    payload: EnrichPricesPayload = EnrichPricesPayload(),
+    _: None = Depends(require_admin),
+) -> dict:
+    """Low-frequency patrol for closed/relocated/paused Tabelog pages and missing coordinates."""
+
+    limit = max(1, min(20, payload.limit))
+    shops = db.restaurants_for_tabelog_patrol(limit=limit)
+    changed = 0
+    coords_updated = 0
+    closed: list[dict] = []
+    relocated: list[dict] = []
+    paused: list[dict] = []
+    flagged_buckets = {
+        "closed": closed,
+        "relocated": relocated,
+        "paused": paused,
+    }
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    for shop in shops:
+        result = check_tabelog_status(shop.tabelog_url)
+        next_status = shop.tabelog_status if result.status == "unknown" else result.status
+        if next_status != shop.tabelog_status:
+            changed += 1
+        bucket = flagged_buckets.get(result.status)
+        if bucket is not None:
+            bucket.append(
+                {
+                    "id": shop.id,
+                    "name": shop.name,
+                    "tabelog_status": next_status,
+                    "relocated_url": result.relocated_url,
+                }
+            )
+        coords = _resolve_missing_coordinates(shop)
+        lat_arg: float | None | object = _UNSET
+        lng_arg: float | None | object = _UNSET
+        if coords is not None:
+            lat_arg, lng_arg = coords
+            coords_updated += 1
+        db.update_restaurant(
+            restaurant_id=shop.id,
+            name=shop.name,
+            category=shop.category,
+            area=shop.area,
+            tabelog_url=shop.tabelog_url,
+            google_maps_url=shop.google_maps_url,
+            image_url=shop.image_url,
+            recommended_by=shop.recommended_by,
+            comments=None,
+            keywords=shop.tags or shop.keywords,
+            business_hours_text=shop.business_hours_text,
+            business_hours_json=shop.business_hours_json,
+            latitude=lat_arg,
+            longitude=lng_arg,
+            tabelog_status=next_status,
+            tabelog_status_checked_at=checked_at,
+        )
+
+    return {
+        "ok": True,
+        "checked": len(shops),
+        "changed": changed,
+        "closed": closed,
+        "relocated": relocated,
+        "paused": paused,
+        "coords_updated": coords_updated,
     }
 
 
