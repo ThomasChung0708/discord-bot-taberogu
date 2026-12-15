@@ -19,6 +19,7 @@ import os
 import re
 import hashlib
 import hmac
+import html
 import ipaddress
 import logging
 import math
@@ -48,11 +49,15 @@ from db import (
     normalize_visit_status,
 )
 from extractor import (
+    _is_short_google_maps_url,
     check_tabelog_status,
     extract_coordinates_from_google_maps_url,
+    extract_google_maps_query,
     fetch_tabelog_business_hours,
     fetch_tabelog_coordinates,
     fetch_tabelog_price_info,
+    geocode_place_coordinates,
+    resolve_google_maps_url,
 )
 from hours_parser import (
     TOKYO_TZ,
@@ -81,6 +86,8 @@ if GOOGLE_SERVICE_ACCOUNT_FILE and not GOOGLE_SERVICE_ACCOUNT_FILE.is_absolute()
     GOOGLE_SERVICE_ACCOUNT_FILE = BASE_DIR / GOOGLE_SERVICE_ACCOUNT_FILE
 GOOGLE_SHEETS_WORKSHEET = os.getenv("GOOGLE_SHEETS_WORKSHEET", "restaurants").strip() or "restaurants"
 GOOGLE_MY_MAPS_URL = os.getenv("GOOGLE_MY_MAPS_URL", "").strip()
+GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
+GOOGLE_MAPS_SERVER_API_KEY = os.getenv("GOOGLE_MAPS_SERVER_API_KEY", "").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
 if not SESSION_SECRET:
@@ -380,7 +387,10 @@ def favicon() -> RedirectResponse:
 def map_index() -> str:
     """公開地圖頁。"""
 
-    return MAP_HTML.replace("__MY_MAPS_EMBED_URL__", my_maps_embed_url(GOOGLE_MY_MAPS_URL))
+    return (
+        MAP_HTML.replace("__MY_MAPS_EMBED_URL__", my_maps_embed_url(GOOGLE_MY_MAPS_URL))
+        .replace("__GOOGLE_MAPS_API_KEY__", html.escape(GOOGLE_MAPS_API_KEY, quote=True))
+    )
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -867,7 +877,7 @@ def enrich_prices(payload: EnrichPricesPayload, _: None = Depends(require_admin)
 
 
 def _resolve_missing_coordinates(restaurant: Restaurant) -> tuple[float, float] | None:
-    """Best-effort coordinate backfill from Google Maps URL then Tabelog page."""
+    """Best-effort coordinate backfill from Google Maps URL, Tabelog page, then Places geocoding."""
 
     if restaurant.latitude is not None and restaurant.longitude is not None:
         return None
@@ -878,9 +888,30 @@ def _resolve_missing_coordinates(restaurant: Restaurant) -> tuple[float, float] 
     if coords is not None:
         return coords
     try:
-        return fetch_tabelog_coordinates(restaurant.tabelog_url)
+        coords = fetch_tabelog_coordinates(restaurant.tabelog_url)
     except Exception:
-        return None
+        coords = None
+    if coords is not None:
+        return coords
+    if GOOGLE_MAPS_SERVER_API_KEY:
+        resolved_maps_url = restaurant.google_maps_url
+        if resolved_maps_url and _is_short_google_maps_url(resolved_maps_url):
+            try:
+                resolved_maps_url = resolve_google_maps_url(resolved_maps_url) or resolved_maps_url
+                coords = extract_coordinates_from_google_maps_url(resolved_maps_url)
+            except Exception:
+                coords = None
+            if coords is not None:
+                return coords
+        query = extract_google_maps_query(resolved_maps_url) or (
+            f"{restaurant.name} {restaurant.area or ''}".strip() if restaurant.name else None
+        )
+        if query:
+            try:
+                return geocode_place_coordinates(query, api_key=GOOGLE_MAPS_SERVER_API_KEY)
+            except Exception:
+                return None
+    return None
 
 
 @app.post("/api/enrich-hours")

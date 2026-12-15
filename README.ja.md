@@ -38,6 +38,8 @@ GOOGLE_SHEETS_ID=あなたの Google Sheet ID
 GOOGLE_SERVICE_ACCOUNT_FILE=service-account.json
 GOOGLE_SHEETS_WORKSHEET=restaurants
 GOOGLE_MY_MAPS_URL=あなたの Google My Maps 共有 URL
+GOOGLE_MAPS_API_KEY=
+GOOGLE_MAPS_SERVER_API_KEY=
 ADMIN_PASSWORD=管理画面のパスワード
 SESSION_SECRET=自分で生成して保存するランダムなキー
 PUBLIC_WEB_URL=https://discord-bottaberogudb.org/
@@ -135,6 +137,8 @@ bot は現在のデータベースを `.sqlite3` ファイルにバックアッ�
 Google や食べログの公式 API を使用していないため、見つからない場合や誤った候補が見つかる場合があります。見つからなくてもレストランの基本情報は保存されます。後から `/edit_restaurant` または管理画面で、正しい食べログの URL を追加できます。
 
 ## 共有マップについて
+
+`/map` はインタラクティブ地図と店舗索引を提供します。`.env` に任意の `GOOGLE_MAPS_API_KEY` を設定すると、`/map` で公式の Google Maps JavaScript API によるネイティブ地図描画が有効になります。未設定または読み込みに失敗した場合は、自動的に内蔵のインタラクティブ地図へフォールバックします。また、任意の `GOOGLE_MAPS_SERVER_API_KEY` を設定すると、店舗登録や管理画面の補完時に公式 Google Places Essentials（`places.location`）および Geocoding API で不足している緯度・経度を補完できます。
 
 現在、各データには Google Maps の検索リンクが自動生成されます。また、`/export_map_csv` でエクスポートし、Google My Maps にインポートすることもできます。Google My Maps に直接書き込むための安定した公式 API はないため、次のステップとして以下のいずれかをおすすめします。
 
