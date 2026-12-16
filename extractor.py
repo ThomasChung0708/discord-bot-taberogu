@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+import html
 import json
 import math
 import os
@@ -35,6 +36,46 @@ GOOGLE_MAPS_RE = re.compile(
     r"https?://(?:(?:www\.)?google\.[^\s)>/?#]+/maps[/?#][^\s)>]+|maps\.google\.[^\s)>/?#]+/[?][^\s)>]+|maps\.google\.[^\s)>/?#]+/maps[^\s)>]*|(?:maps\.app\.goo\.gl|goo\.gl/maps)/[^\s)>]+)",
     re.I,
 )
+INSTAGRAM_POST_RE = re.compile(
+    r"https?://(?:www\.|m\.)?instagram\.com/(?:(?!(?:accounts|explore|stories)/)[A-Za-z0-9._-]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?(?:\?[^\s<>()]*)?",
+    re.I,
+)
+INSTAGRAM_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+    "Accept-Language": "zh-TW,ja;q=0.9,en;q=0.8",
+}
+INSTAGRAM_LOGIN_TITLE_RE = re.compile(
+    r"^(?:(?:登入|login|log\s*in)\s*[•·|-]\s*)?instagram(?:\s*[•·|-]\s*(?:登入|login|log\s*in))?$",
+    re.I,
+)
+INSTAGRAM_STATS_WRAPPER_RE = re.compile(
+    r"^.+?\s+-\s+(?P<author>[^:\n]+?)(?:\s+on\s+|\s*於\s*)[^:\n]+?\s*[:：]\s*(?P<quoted>[\"\u201c\u300c].*)$",
+    re.S,
+)
+INSTAGRAM_TITLE_WRAPPER_RE = re.compile(
+    r"^(?P<author>.+?)(?:\s+on\s+|\s*在\s*)Instagram(?:[^:：\n]*?)\s*[:：]\s*(?P<quoted>[\"\u201c\u300c].*)$",
+    re.S | re.I,
+)
+INSTAGRAM_GENERIC_QUOTED_RE = re.compile(
+    r"^[^:\n]{1,120}[:：]\s*(?P<quoted>[\"\u201c\u300c].*)$",
+    re.S,
+)
+VALID_POST_KINDS = frozenset(
+    {"single_restaurant", "non_restaurant", "multi_restaurant", "unidentifiable"}
+)
+BOGUS_RESTAURANT_NAMES = frozenset(
+    {
+        "instagram",
+        "登入 • instagram",
+        "login • instagram",
+        "log in • instagram",
+        "instagram • 登入",
+        "登入",
+        "login",
+        "log in",
+    }
+)
+URL_IN_TEXT_RE = re.compile(r"<?https?://[^\s<>()]+>?", re.I)
 SHORT_GOOGLE_MAPS_HOSTS = frozenset({"maps.app.goo.gl", "goo.gl", "g.co"})
 GOOGLE_MAPS_PIN_RE = re.compile(r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)")
 GOOGLE_MAPS_VIEWPORT_RE = re.compile(r"@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")
@@ -112,6 +153,37 @@ TABELOG_HEADERS = {
     "Accept-Language": "ja,en-US;q=0.8,en;q=0.6",
 }
 DISCORD_IMAGE_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
+CACHEABLE_IMAGE_EXACT_HOSTS = frozenset(
+    {
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+        "images-ext-1.discordapp.net",
+        "images-ext-2.discordapp.net",
+    }
+)
+CACHEABLE_IMAGE_HOST_SUFFIXES = (
+    "cdninstagram.com",
+    "fbcdn.net",
+    "public.blob.vercel-storage.com",
+)
+NON_IMAGE_DOCUMENT_EXTENSIONS = (
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".txt",
+    ".csv",
+    ".zip",
+    ".rar",
+    ".mp4",
+    ".mov",
+    ".webm",
+    ".mp3",
+    ".wav",
+)
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {
@@ -156,6 +228,18 @@ class ExtractionResult:
     latitude: float | None = None
     longitude: float | None = None
     tabelog_status: str = "open"
+    post_kind: str = "single_restaurant"
+
+
+@dataclass(frozen=True)
+class InstagramPostInfo:
+    """Instagram 公開貼文頁面的 OpenGraph 中繼資料。"""
+
+    url: str
+    caption: str | None = None
+    author_hint: str | None = None
+    image_url: str | None = None
+    login_walled: bool = False
 
 
 @dataclass(frozen=True)
@@ -200,6 +284,110 @@ def find_google_maps_url(text: str) -> str | None:
 
     match = GOOGLE_MAPS_RE.search(text)
     return match.group(0) if match else None
+
+
+def find_instagram_url(text: str) -> str | None:
+    """找出第一個具體的 Instagram 貼文/Reels/TV 網址，排除個人檔案與登入頁。"""
+
+    match = INSTAGRAM_POST_RE.search(text)
+    return match.group(0) if match else None
+
+
+def _meta_content(soup: BeautifulSoup, **attrs: str) -> str | None:
+    tag = soup.find("meta", attrs=attrs)
+    if tag and tag.get("content"):
+        text = html.unescape(str(tag["content"])).strip()
+        return text or None
+    return None
+
+
+def _strip_instagram_outer_quotes(quoted: str) -> str | None:
+    text = quoted.strip()
+    if not text:
+        return None
+    quote_pairs = {'"': '"', "\u201c": "\u201d", "\u300c": "\u300d"}
+    opener = text[0]
+    closer = quote_pairs.get(opener)
+    if not closer:
+        return None
+    inner = text[1:]
+    inner = re.sub(rf"{re.escape(closer)}\.?\s*$", "", inner)
+    if opener == "\u201c":
+        inner = re.sub(r'"\.?\s*$', "", inner)
+    cleaned = inner.strip()
+    return cleaned or None
+
+
+def _parse_instagram_meta_text(text: str | None) -> tuple[str | None, str | None]:
+    if not text:
+        return None, None
+    unescaped = html.unescape(str(text)).strip()
+    if not unescaped:
+        return None, None
+    for pattern in (INSTAGRAM_STATS_WRAPPER_RE, INSTAGRAM_TITLE_WRAPPER_RE):
+        match = pattern.match(unescaped)
+        if match:
+            caption = _strip_instagram_outer_quotes(match.group("quoted"))
+            author = match.group("author").strip() or None
+            return caption, author
+    match = INSTAGRAM_GENERIC_QUOTED_RE.match(unescaped)
+    if match:
+        return _strip_instagram_outer_quotes(match.group("quoted")), None
+    return None, None
+
+
+def fetch_instagram_post_info(url: str | None, *, timeout: int = 8) -> InstagramPostInfo | None:
+    """抓取 Instagram 公開貼文的 OpenGraph 標題、內文與預覽圖。"""
+
+    if not url or not find_instagram_url(url):
+        return None
+    safe_url = sanitize_url(url)
+    if not safe_url:
+        return None
+    try:
+        resp = requests.get(
+            safe_url,
+            timeout=timeout,
+            headers=INSTAGRAM_HEADERS,
+            allow_redirects=True,
+        )
+        resp.raise_for_status()
+    except requests.RequestException:
+        return None
+
+    final_url = str(getattr(resp, "url", None) or safe_url)
+    if "/accounts/login" in urlparse(final_url).path.lower():
+        return InstagramPostInfo(url=safe_url, caption=None, login_walled=True)
+
+    soup = BeautifulSoup(getattr(resp, "text", "") or "", "html.parser")
+    og_title = _meta_content(soup, property="og:title")
+    og_desc = _meta_content(soup, property="og:description")
+    meta_desc = _meta_content(soup, name="description")
+    og_image = _meta_content(soup, property="og:image")
+    page_title = html.unescape(soup.title.string).strip() if soup.title and soup.title.string else None
+
+    parsed_candidates = [
+        _parse_instagram_meta_text(og_desc),
+        _parse_instagram_meta_text(meta_desc),
+        _parse_instagram_meta_text(og_title),
+    ]
+    captions = [caption for caption, _ in parsed_candidates if caption]
+    authors = [author for _, author in parsed_candidates if author]
+    caption = max(captions, key=len) if captions else None
+    author_hint = authors[0] if authors else None
+
+    title_for_gate = (og_title or page_title or "").strip()
+    if not caption or (title_for_gate and INSTAGRAM_LOGIN_TITLE_RE.fullmatch(title_for_gate)):
+        return InstagramPostInfo(url=safe_url, caption=None, login_walled=True)
+
+    image_url = sanitize_url(og_image, image=True) if og_image else None
+    return InstagramPostInfo(
+        url=safe_url,
+        caption=caption,
+        author_hint=author_hint,
+        image_url=image_url,
+        login_walled=False,
+    )
 
 
 def _fetch_tabelog_soup(url: str | None, *, timeout: int = 6) -> BeautifulSoup | None:
@@ -1195,6 +1383,27 @@ def google_maps_search_url(name: str, area: str | None = None) -> str:
     return f"https://www.google.com/maps/search/?api=1&query={quote_plus(query)}"
 
 
+def _has_substantive_text_without_urls(text: str) -> bool:
+    without_urls = URL_IN_TEXT_RE.sub(" ", text or "")
+    return bool(re.sub(r"[\s<>()\[\]{}.,;:!?！？。、「」『』/\\|·•\-–—]+", "", without_urls))
+
+
+def _is_bogus_restaurant_name(value: str | None) -> bool:
+    if not value:
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.lower()
+    if lowered in BOGUS_RESTAURANT_NAMES or INSTAGRAM_LOGIN_TITLE_RE.fullmatch(cleaned):
+        return True
+    if re.match(r"^(?:https?://|www\.)", lowered):
+        return True
+    if re.fullmatch(r"@[A-Za-z0-9._-]+", cleaned):
+        return True
+    return False
+
+
 def extract_restaurant(
     *,
     client: OpenAI,
@@ -1220,6 +1429,29 @@ def extract_restaurant(
     combined = "\n".join(all_text)
     tabelog_url = find_tabelog_url(combined)
     google_maps_url = find_google_maps_url(combined)
+    instagram_url = find_instagram_url(combined)
+    ig_info = fetch_instagram_post_info(instagram_url) if instagram_url else None
+
+    if (
+        instagram_url
+        and not tabelog_url
+        and not google_maps_url
+        and not _has_substantive_text_without_urls(combined)
+        and (ig_info is None or ig_info.login_walled or not (ig_info.caption or "").strip())
+    ):
+        return ExtractionResult(
+            name=None,
+            category="未分類",
+            area=None,
+            tabelog_url=None,
+            google_maps_url=None,
+            image_url=None,
+            comments="",
+            keywords=[],
+            reason="無法讀取此 Instagram 貼文內容，可能為私人帳號或需登入，請在訊息補上店名後再試。",
+            post_kind="unidentifiable",
+        )
+
     resolved_google_maps_url = google_maps_url
     short_gmaps_fetched = False
     if place_name_from_google_maps_url is _ORIG_PLACE_NAME_FROM_GOOGLE_MAPS_URL:
@@ -1249,7 +1481,7 @@ def extract_restaurant(
         tabelog_title = fetch_tabelog_title(tabelog_url)
     tabelog_title_name, tabelog_title_area, tabelog_title_category = parse_tabelog_title(tabelog_title)
 
-    prompt = {
+    prompt: dict[str, object] = {
         "messages": plain_messages,
         "tabelog_url": tabelog_url,
         "tabelog_title": tabelog_title,
@@ -1257,6 +1489,9 @@ def extract_restaurant(
         "google_maps_place_name": google_maps_place_name,
         "rule": "Extract restaurant information only. Do not judge whether the restaurant is good or recommended. If a restaurant name or Tabelog title is available, return it.",
     }
+    if instagram_url:
+        prompt["instagram_url"] = instagram_url
+        prompt["instagram_caption"] = ig_info.caption if ig_info else None
 
     response = create_chat_completion(
         client,
@@ -1269,10 +1504,19 @@ def extract_restaurant(
             {
                 "role": "system",
                 "content": (
-                    "You extract restaurant memory from Discord chat. "
-                    "Return compact JSON with keys: name(string|null), "
-                    "category(string), area(string|null), comments(string), keywords(array of strings), "
-                    "reason(string). Use Traditional Chinese for comments/reason. "
+                    "You extract restaurant memory from Discord chat and classify the post. "
+                    "Return compact JSON with keys: post_kind(string), name(string|null), "
+                    "category(string), area(string|null), address(string|null), comments(string), "
+                    "keywords(array of strings), reason(string). "
+                    "post_kind MUST be one of: "
+                    "'single_restaurant' (one specific visitable restaurant, cafe, ramen shop, bar, or dessert shop; "
+                    "identify the shop name from message text, Instagram caption, hashtags like #中華ソバビリケン浅草店, "
+                    "or Discord embed title/fields), "
+                    "'non_restaurant' (name=null: travel/sightseeing, pets, memes, outfits, shopping, daily life, events, "
+                    "home cooking, supermarket/konbini packaged snacks, or anything not about a visitable restaurant/cafe/bar/dessert shop), "
+                    "'multi_restaurant' (name=null: multi-shop roundups or listicles without one single focal restaurant), "
+                    "'unidentifiable' (name=null: food shown without any identifiable restaurant name). "
+                    "Use Traditional Chinese for comments/reason. "
                     "Do not reject restaurants because there is no review or recommendation. "
                     "If there is no review text, comments can briefly say that only basic restaurant info was saved. "
                     "Category should be short, e.g. 拉麵, 燒肉, 咖啡, 居酒屋."
@@ -1284,15 +1528,45 @@ def extract_restaurant(
 
     raw = response.choices[0].message.content or "{}"
     data = json.loads(raw)
+    raw_post_kind = _clean_optional(data.get("post_kind"))
+    post_kind = raw_post_kind if raw_post_kind in VALID_POST_KINDS else "single_restaurant"
+
     name = _clean_optional(data.get("name"))
-    if not name:
+    if _is_bogus_restaurant_name(name):
+        name = None
+    if not name and post_kind == "single_restaurant":
         name = google_maps_place_name or tabelog_title_name
+    if _is_bogus_restaurant_name(name):
+        name = None
+    if post_kind != "single_restaurant" and not tabelog_url:
+        name = None
+
     area = _clean_optional(data.get("area"))
     if not area:
         area = tabelog_title_area
+    address = _clean_optional(data.get("address"))
     category = str(data.get("category") or "未分類").strip()
     if category == "未分類" and tabelog_title_category:
         category = tabelog_title_category
+
+    comments = str(data.get("comments") or "").strip()
+    if instagram_url and name and post_kind == "single_restaurant" and instagram_url not in comments:
+        comments = f"{comments}\nInstagram: {instagram_url}" if comments else f"Instagram: {instagram_url}"
+
+    if not name and not tabelog_url:
+        return ExtractionResult(
+            name=None,
+            category=category,
+            area=area,
+            tabelog_url=None,
+            google_maps_url=google_maps_url,
+            image_url=None,
+            comments=comments,
+            keywords=[str(k).strip() for k in data.get("keywords", []) if str(k).strip()],
+            reason=str(data.get("reason") or "").strip(),
+            post_kind=post_kind,
+        )
+
     if not tabelog_url:
         tabelog_url = find_tabelog_url_by_search(name, area)
     google_url = google_maps_url or (google_maps_search_url(name, area) if name else None)
@@ -1309,11 +1583,15 @@ def extract_restaurant(
     attachment_image_url = _resolve_attachment_image_url(messages)
     if attachment_image_url:
         image_url = attachment_image_url
-    elif fetch_tabelog_image_url is _ORIG_FETCH_TABELOG_IMAGE_URL:
-        soup = get_tabelog_soup(tabelog_url)
-        image_url = _parse_tabelog_image_url_from_soup(soup) if soup is not None else None
     else:
-        image_url = fetch_tabelog_image_url(tabelog_url)
+        ig_image_url = _resolve_instagram_image_url(ig_info)
+        if ig_image_url:
+            image_url = ig_image_url
+        elif fetch_tabelog_image_url is _ORIG_FETCH_TABELOG_IMAGE_URL:
+            soup = get_tabelog_soup(tabelog_url)
+            image_url = _parse_tabelog_image_url_from_soup(soup) if soup is not None else None
+        else:
+            image_url = fetch_tabelog_image_url(tabelog_url)
 
     coords = extract_coordinates_from_google_maps_url(resolved_google_maps_url)
     if coords is None:
@@ -1327,7 +1605,9 @@ def extract_restaurant(
         coords = extract_coordinates_from_google_maps_url(resolved_google_maps_url)
     if coords is None:
         geocode_query = extract_google_maps_query(resolved_google_maps_url) or (
-            f"{name} {area or ''}".strip() if name else None
+            f"{name} {address}".strip()
+            if name and address
+            else (f"{name} {area or ''}".strip() if name else None)
         )
         if geocode_query:
             coords = geocode_place_coordinates(geocode_query)
@@ -1347,7 +1627,7 @@ def extract_restaurant(
         tabelog_url=tabelog_url,
         google_maps_url=google_url,
         image_url=image_url,
-        comments=str(data.get("comments") or "").strip(),
+        comments=comments,
         keywords=[str(k).strip() for k in data.get("keywords", []) if str(k).strip()],
         reason=str(data.get("reason") or "").strip(),
         lunch_budget_text=price_info.lunch_budget_text,
@@ -1362,6 +1642,7 @@ def extract_restaurant(
         latitude=latitude,
         longitude=longitude,
         tabelog_status=tabelog_status,
+        post_kind=post_kind,
     )
 
 
@@ -1387,11 +1668,38 @@ def detect_image_type(data: bytes | bytearray) -> str | None:
 
 
 def is_discord_attachment_url(url: str) -> bool:
-    parsed = urlparse(str(url).strip())
+    raw = str(url or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+        return False
+    parsed = urlparse(raw)
     return (
         parsed.scheme.lower() in {"http", "https"}
+        and parsed.username is None
+        and parsed.password is None
         and (parsed.hostname or "").lower() in DISCORD_IMAGE_HOSTS
     )
+
+
+def is_cacheable_external_image_url(url: str) -> bool:
+    raw = str(url or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+        return False
+    parsed = urlparse(raw)
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if parsed.path.lower().endswith(NON_IMAGE_DOCUMENT_EXTENSIONS):
+        return False
+    scheme = parsed.scheme.lower()
+    if host in DISCORD_IMAGE_HOSTS:
+        return scheme in {"http", "https"}
+    if scheme != "https":
+        return False
+    if host in CACHEABLE_IMAGE_EXACT_HOSTS:
+        return True
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in CACHEABLE_IMAGE_HOST_SUFFIXES)
 
 
 def _header_value(headers: object, name: str) -> str | None:
@@ -1412,8 +1720,8 @@ def _restaurant_image_dir() -> Path:
     return upload_dir / "restaurants"
 
 
-def download_discord_image_attachment(url: str) -> str | None:
-    if not is_discord_attachment_url(url):
+def _download_cached_image(url: str, *, validator, filename_prefix: str) -> str | None:
+    if not validator(url):
         return None
     resp = None
     try:
@@ -1421,11 +1729,12 @@ def download_discord_image_attachment(url: str) -> str | None:
             url,
             timeout=6,
             stream=True,
+            allow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 restaurant-memory-bot/0.1"},
         )
         resp.raise_for_status()
         final_url = getattr(resp, "url", None)
-        if isinstance(final_url, str) and final_url and not is_discord_attachment_url(final_url):
+        if isinstance(final_url, str) and final_url and not validator(final_url):
             return None
         content_length = _header_value(getattr(resp, "headers", None), "content-length")
         if content_length is not None:
@@ -1457,7 +1766,7 @@ def download_discord_image_attachment(url: str) -> str | None:
     if not detected_type:
         return None
     suffix = ALLOWED_IMAGE_TYPES[detected_type]
-    filename = f"discord-{uuid.uuid4().hex}{suffix}"
+    filename = f"{filename_prefix}-{uuid.uuid4().hex}{suffix}"
     image_dir = _restaurant_image_dir()
     try:
         image_dir.mkdir(parents=True, exist_ok=True)
@@ -1467,12 +1776,23 @@ def download_discord_image_attachment(url: str) -> str | None:
     return f"/uploads/restaurants/{filename}"
 
 
+def download_discord_image_attachment(url: str) -> str | None:
+    return _download_cached_image(url, validator=is_discord_attachment_url, filename_prefix="discord")
+
+
+def download_external_restaurant_image(url: str) -> str | None:
+    prefix = "discord" if is_discord_attachment_url(url) else "ext"
+    return _download_cached_image(url, validator=is_cacheable_external_image_url, filename_prefix=prefix)
+
+
 def _iter_image_attachment_urls(messages: list[MessageSnippet]) -> list[str]:
     urls: list[str] = []
     for message in messages:
         for url in message.attachment_urls:
-            raw_url = str(url)
-            if urlparse(raw_url).path.lower().endswith(IMAGE_EXTENSIONS):
+            raw_url = str(url).strip()
+            if not raw_url:
+                continue
+            if urlparse(raw_url).path.lower().endswith(IMAGE_EXTENSIONS) or is_cacheable_external_image_url(raw_url):
                 urls.append(raw_url)
     return urls
 
@@ -1490,6 +1810,20 @@ def _resolve_attachment_image_url(messages: list[MessageSnippet]) -> str | None:
             local_url = download_discord_image_attachment(url)
             if local_url:
                 return local_url
+        elif is_cacheable_external_image_url(url):
+            local_url = download_external_restaurant_image(url)
+            if local_url:
+                return local_url
         else:
-            return url
+            safe = sanitize_url(url, image=True)
+            if safe:
+                return safe
     return None
+
+
+def _resolve_instagram_image_url(ig_info: InstagramPostInfo | None) -> str | None:
+    if not ig_info or not ig_info.image_url:
+        return None
+    if is_cacheable_external_image_url(ig_info.image_url):
+        return download_external_restaurant_image(ig_info.image_url)
+    return sanitize_url(ig_info.image_url, image=True)
