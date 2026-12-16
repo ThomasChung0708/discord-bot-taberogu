@@ -4,6 +4,11 @@
 .toggle-chip:hover{background:var(--tint)}
 .toggle-chip:has(input:checked){border-color:var(--matcha);color:var(--matcha);background:var(--tint);font-weight:600}
 .toggle-chip input[type="checkbox"]{width:18px;height:18px;min-height:0;padding:0;margin:0;accent-color:var(--matcha);flex:0 0 auto;cursor:pointer}
+.toolbar-share{margin-left:auto;display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.share-button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:.45rem .9rem;border:1px solid var(--edge);border-radius:var(--radius);background:var(--surface);color:var(--ink);font-size:var(--text-sm);transition:background-color var(--motion) var(--ease),border-color var(--motion) var(--ease),color var(--motion) var(--ease)}
+.share-button:hover{background:var(--tint);border-color:var(--ink)}
+.share-button.is-copied{border-color:var(--accent);color:var(--accent);background:var(--tint);font-weight:600}
+.share-status{font-size:var(--text-sm);color:var(--accent)}
 .shop-list{border-top:1px solid var(--ink)}
 
 .shop-row{width:100%;display:grid;grid-template-columns:96px minmax(0,1fr) minmax(150px,210px) 60px;gap:var(--space-6);align-items:center;text-align:left;border:0;border-bottom:1px solid var(--line);padding:var(--space-6) 0;border-radius:0}
@@ -42,12 +47,13 @@ body:has(dialog[open]){overflow:hidden}
 .detail-facts dt{font-size:var(--text-sm);color:var(--muted)}
 .detail-facts dd{margin:var(--space-1) 0 0}
 .detail-facts .wide{grid-column:1/-1}
-.detail-links{display:flex;gap:var(--space-2);flex-wrap:wrap;margin-block:var(--space-6)}
+.detail-links{display:flex;gap:var(--space-2);flex-wrap:wrap;align-items:center;margin-block:var(--space-6)}
 .detail-comments h3{margin-bottom:var(--space-4)}
 .legacy-note{margin-top:var(--space-6)}
 
 @media(max-width:700px){.toolbar{grid-template-columns:1fr 1fr;gap:var(--space-3)}
 .toolbar>label:last-of-type{grid-column:1/-1}
+.toolbar-share{margin-left:0}
 .shop-row{grid-template-columns:64px minmax(0,1fr);gap:var(--space-3);padding-block:var(--space-4)}
 .shop-thumb{width:64px}
 .row-prices{grid-column:2}

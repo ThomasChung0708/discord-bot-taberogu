@@ -210,5 +210,293 @@ async function testPublic() {
   assert(!publicUrls.at(-1).includes('open_now=')&&!publicUrls.at(-1).includes('open_sunday='),'Cleared request omits open filters');
   console.log('PASS public: date-only comments, admin creators, single missing-budget line, recorded budgets, status/open badges, open filters and detail');
 }
-(async()=>{await testAdmin();await testShared();await testPublic();})().catch(error=>{console.error(error);process.exitCode=1;});
+function selectNode() {
+  const el=node('select');
+  let selected='';
+  const syncValue=()=>{
+    const values=el.children.map(option=>String(option.value??''));
+    if(!values.includes(selected))selected=values[0]??'';
+  };
+  el.replaceChildren=(...children)=>{el.children=children;syncValue();};
+  el.append=(...children)=>{el.children.push(...children);};
+  Object.defineProperty(el,'value',{
+    get:()=>selected,
+    set:next=>{
+      const candidate=String(next);
+      const values=el.children.map(option=>String(option.value??''));
+      if(values.includes(candidate))selected=candidate;
+      else selected=values[0]??'';
+    }
+  });
+  return el;
+}
+
+function makePublicRig({initialUrl='http://fixture/',shops=[],areas=['渋谷','新宿'],categories=['咖啡廳','拉麵'],clipboard=null}={}) {
+  const nodes=new Map();
+  const template=fs.readFileSync('templates/public.html','utf8');
+  for(const match of template.matchAll(/<([a-z]+)\b[^>]*\bid="([^"]+)"[^>]*>/gi)) {
+    const [,tag,id]=match;
+    const item=tag.toLowerCase()==='select'?selectNode():node(tag);
+    item.id=id;
+    const classes=new Set();
+    item.classList={
+      add:name=>classes.add(name),
+      remove:name=>classes.delete(name),
+      toggle:(name,force)=>force===undefined?(classes.has(name)?(classes.delete(name),false):(classes.add(name),true)):(force?(classes.add(name),true):(classes.delete(name),false)),
+      contains:name=>classes.has(name)
+    };
+    const zhMatch=match[0].match(/data-zh="([^"]+)"/);
+    const jaMatch=match[0].match(/data-ja="([^"]+)"/);
+    if(zhMatch)item.dataset.zh=zhMatch[1];
+    if(jaMatch)item.dataset.ja=jaMatch[1];
+    if(id==='shopDetail') {
+      item.close=()=>{if(!item.open)return;item.open=false;for(const fn of item.handlers.close||[])fn();};
+    }
+    nodes.set(id,item);
+  }
+  const initialOption=(value='')=>Object.assign(node('option'),{value});
+  nodes.get('area').replaceChildren(initialOption(''));
+  nodes.get('category').replaceChildren(initialOption(''));
+  nodes.get('visitStatus').replaceChildren(initialOption(''),initialOption('wishlist'),initialOption('visited'));
+  const langButtons=['zh','ja'].map(lang=>Object.assign(node('button'),{dataset:{language:lang}}));
+  const docHandlers={};
+  const winHandlers={};
+  const document={
+    documentElement:{},body:{dataset:{page:'public'}},
+    getElementById:id=>{assert(nodes.has(id),`Unknown node ${id}`);return nodes.get(id);},
+    querySelectorAll:selector=>{
+      if(selector==='[data-language]')return langButtons;
+      if(selector==='[data-zh]')return Array.from(nodes.values()).filter(item=>'zh' in item.dataset);
+      if(selector==='[data-testid="shop-open"]')return nodes.get('grid').children;
+      return [];
+    },
+    addEventListener(type,fn){(docHandlers[type]??=[]).push(fn);},
+    dispatchEvent(event){for(const fn of docHandlers[event.type]||[])fn(event);},
+    createElement:tag=>{
+      const created=node(tag);
+      const classes=new Set();
+      created.classList={
+        add:name=>classes.add(name),
+        remove:name=>classes.delete(name),
+        toggle:(name,force)=>force===undefined?(classes.has(name)?(classes.delete(name),false):(classes.add(name),true)):(force?(classes.add(name),true):(classes.delete(name),false)),
+        contains:name=>classes.has(name)
+      };
+      return created;
+    },
+    createTextNode:value=>({textContent:value})
+  };
+  const parsed=new URL(initialUrl);
+  const location={href:parsed.href,search:parsed.search,pathname:parsed.pathname};
+  const replaceCalls=[];
+  const history={
+    replaceState(_state,_title,nextUrl){
+      const resolved=new URL(String(nextUrl),location.href);
+      location.href=resolved.href;
+      location.search=resolved.search;
+      location.pathname=resolved.pathname;
+      replaceCalls.push(resolved.href);
+    }
+  };
+  const timers=new Map();
+  let nextTimerId=1;
+  const fakeSetTimeout=(fn,delay)=>{
+    const id=nextTimerId++;
+    timers.set(id,{fn,delay});
+    return id;
+  };
+  const fakeClearTimeout=id=>{timers.delete(id);};
+  const flushTimers=()=>{
+    for(const [id,entry] of Array.from(timers.entries())){timers.delete(id);entry.fn();}
+  };
+  const windowObj={
+    addEventListener(type,fn){(winHandlers[type]??=[]).push(fn);},
+    dispatchPopstate(nextUrl){
+      const resolved=new URL(nextUrl,location.href);
+      location.href=resolved.href;
+      location.search=resolved.search;
+      location.pathname=resolved.pathname;
+      for(const fn of winHandlers.popstate||[])fn({type:'popstate'});
+    }
+  };
+  const context={
+    document,window:windowObj,URL,URLSearchParams,Event,
+    setTimeout:fakeSetTimeout,clearTimeout:fakeClearTimeout,AbortController,
+    location,history,console
+  };
+  if(clipboard!==null)context.navigator={clipboard};
+  vm.runInNewContext(fs.readFileSync('static/js/notebook.js','utf8'),context);
+  context.Notebook=context.window.Notebook;
+  context.Notebook.debounce=fn=>fn;
+  const requests=[];
+  let returnEmpty=false;
+  context.Notebook.request=async url=>{
+    requests.push(url);
+    if(url.startsWith('/api/restaurants?'))return {restaurants:returnEmpty?[]:shops,areas,categories};
+    if(url.endsWith('/comments'))return {comments:[]};
+    return shops.find(shop=>String(shop.id)===url.split('/').pop());
+  };
+  vm.runInNewContext(fs.readFileSync('static/js/public.js','utf8'),context);
+  const settle=async()=>{for(let i=0;i<16;i++)await Promise.resolve();};
+  return {
+    context,N:context.Notebook,get:context.Notebook.$,location,replaceCalls,requests,
+    langButtons,flushTimers,settle,setEmpty:flag=>{returnEmpty=flag;},
+    popstate:url=>windowObj.dispatchPopstate(url)
+  };
+}
+
+async function testPublicDeepLinkAndShare() {
+  const shops=[
+    {id:1,name:'新宿拉麵',area:'新宿',category:'拉麵',visit_status:'visited',tabelog_status:'open',is_open_now:true,is_open_sunday:true},
+    {id:2,name:'渋谷喫茶',area:'渋谷',category:'咖啡廳',visit_status:'wishlist',tabelog_status:'open',is_open_now:false,is_open_sunday:true}
+  ];
+  const copied=[];
+  const initial='http://fixture/?q=%E6%8B%89%E9%BA%B5&area=%E6%96%B0%E5%AE%BF&category=%E6%8B%89%E9%BA%B5&visit=visited&open_now=1&open_sunday=1&shop=2';
+  const rig=makePublicRig({
+    initialUrl:initial,
+    shops,
+    clipboard:{writeText:async value=>{copied.push(value);}}
+  });
+  await rig.settle();
+  const {get,requests,location,replaceCalls,langButtons,flushTimers,settle,setEmpty,popstate}=rig;
+  assert.equal(get('keyword').value,'拉麵','Initial q hydrates keyword input');
+  assert.equal(get('area').value,'新宿','Initial area survives fillSelect with browser-faithful select');
+  assert.equal(get('category').value,'拉麵','Initial category survives fillSelect with browser-faithful select');
+  assert.equal(get('visitStatus').value,'visited','Initial visit hydrates visitStatus select');
+  assert.equal(get('openNow').checked,true,'Initial open_now hydrates checkbox');
+  assert.equal(get('openSunday').checked,true,'Initial open_sunday hydrates checkbox');
+  const firstListUrl=new URL(requests[0],'http://fixture');
+  assert.equal(firstListUrl.pathname,'/api/restaurants');
+  assert.equal(firstListUrl.searchParams.get('keyword'),'拉麵','First list request uses hydrated keyword');
+  assert.equal(firstListUrl.searchParams.get('area'),'新宿','First list request uses hydrated area');
+  assert.equal(firstListUrl.searchParams.get('category'),'拉麵','First list request uses hydrated category');
+  assert.equal(firstListUrl.searchParams.get('visit_status'),'visited','First list request uses hydrated visit_status');
+  assert.equal(firstListUrl.searchParams.get('open_now'),'1','First list request uses hydrated open_now');
+  assert.equal(firstListUrl.searchParams.get('open_sunday'),'1','First list request uses hydrated open_sunday');
+  assert.equal(get('shopDetail').open,true,'Initial shop query opens detail modal');
+  assert(requests.includes('/api/restaurants/2'),'Initial shop query fetches matching restaurant');
+
+  get('keyword').value='喫茶';
+  for(const fn of get('keyword').handlers.input||[])fn();
+  await settle();
+  get('area').value='渋谷';
+  for(const fn of get('area').handlers.change||[])fn();
+  await settle();
+  get('category').value='咖啡廳';
+  for(const fn of get('category').handlers.change||[])fn();
+  await settle();
+  get('visitStatus').value='wishlist';
+  for(const fn of get('visitStatus').handlers.change||[])fn();
+  await settle();
+  get('openNow').checked=false;
+  for(const fn of get('openNow').handlers.change||[])fn();
+  await settle();
+  let currentParams=new URL(location.href).searchParams;
+  assert.equal(currentParams.get('q'),'喫茶','Keyword input syncs q param');
+  assert.equal(currentParams.get('area'),'渋谷','Area change syncs area param');
+  assert.equal(currentParams.get('category'),'咖啡廳','Category change syncs category param');
+  assert.equal(currentParams.get('visit'),'wishlist','Visit change syncs visit param');
+  assert.equal(currentParams.has('open_now'),false,'Unchecked open_now is omitted from URL');
+  assert.equal(currentParams.get('open_sunday'),'1','Checked open_sunday remains in URL');
+  assert.equal(currentParams.get('shop'),'2','Filter updates preserve open shop param');
+
+  setEmpty(true);
+  for(const fn of get('openSunday').handlers.change||[])fn();
+  await settle();
+  const clearBtn=get('listState').children.find(child=>child.tagName==='BUTTON');
+  assert(clearBtn,'Empty state provides clear button');
+  setEmpty(false);
+  for(const fn of clearBtn.handlers.click||[])fn();
+  await settle();
+  currentParams=new URL(location.href).searchParams;
+  assert.deepEqual(Array.from(currentParams.keys()),['shop'],'Clear filters removes filter params while preserving open shop');
+  assert.equal(currentParams.get('shop'),'2','Clear filters keeps active shop id');
+
+  for(const fn of get('closeDetail').handlers.click||[])fn();
+  await settle();
+  assert.equal(get('shopDetail').open,false,'Close button closes modal');
+  assert.equal(location.search,'','Closing detail modal removes shop param');
+
+  const replaceCountBeforePop=replaceCalls.length;
+  popstate('http://fixture/?keyword=%E5%92%96%E5%95%A1&area=%E6%B8%8B%E8%B0%B7&visit_status=wishlist&open_sunday=1&shop=1');
+  await settle();
+  assert.equal(replaceCalls.length,replaceCountBeforePop,'popstate does not duplicate history entries');
+  assert.equal(get('keyword').value,'咖啡','popstate restores legacy keyword alias');
+  assert.equal(get('area').value,'渋谷','popstate restores area');
+  assert.equal(get('visitStatus').value,'wishlist','popstate restores legacy visit_status alias');
+  assert.equal(get('openSunday').checked,true,'popstate restores open_sunday');
+  assert.equal(get('shopDetail').open,true,'popstate opens detail modal for shop param');
+  assert(requests.includes('/api/restaurants/1'),'popstate loads requested shop');
+
+  const listRequestsBeforeShopClose=requests.filter(url=>url.startsWith('/api/restaurants?')).length;
+  popstate('http://fixture/?q=%E5%92%96%E5%95%A1&area=%E6%B8%8B%E8%B0%B7&visit=wishlist&open_sunday=1');
+  await settle();
+  assert.equal(replaceCalls.length,replaceCountBeforePop,'popstate modal close does not push or replace history');
+  assert.equal(get('shopDetail').open,false,'popstate without shop closes open modal');
+  assert.equal(requests.filter(url=>url.startsWith('/api/restaurants?')).length,listRequestsBeforeShopClose,'popstate changing only shop does not reload list');
+
+  for(const fn of get('copyShareLink').handlers.click||[])fn();
+  await settle();
+  assert.equal(copied.at(-1),location.href,'Toolbar share button copies current filtered URL');
+  assert.equal(get('copyShareLink').textContent,'已複製連結','Toolbar share button shows zh copied text');
+  assert(get('copyShareLink').classList.contains('is-copied'),'Toolbar share button marks copied state');
+
+  for(const fn of langButtons[1].handlers.click||[])fn();
+  await settle();
+  assert.equal(get('copyShareLink').textContent,'コピーしました','Language switch updates active copied text to ja');
+  flushTimers();
+  assert.equal(get('copyShareLink').textContent,'検索リンクをコピー','Toolbar share button resets to ja label');
+
+  const firstRow=get('grid').children[0];
+  for(const fn of firstRow.handlers.click||[])fn();
+  await settle();
+  const detailLinks=get('detailContent').children.find(child=>child.className==='detail-links');
+  const detailShareBtn=detailLinks.children.find(child=>child.dataset?.testid==='copy-shop-link');
+  assert(detailShareBtn,'Detail modal renders share button inside .detail-links');
+  assert.equal(detailShareBtn.textContent,'お店のリンクをコピー','Detail share button uses ja label');
+  for(const fn of detailShareBtn.handlers.click||[])fn();
+  await settle();
+  assert.equal(copied.at(-1),'http://fixture/?shop=1','Detail share button copies canonical shop URL');
+  assert.equal(detailShareBtn.textContent,'コピーしました','Detail share button shows ja copied text');
+
+  for(const fn of langButtons[0].handlers.click||[])fn();
+  await settle();
+  const zhDetailLinks=get('detailContent').children.find(child=>child.className==='detail-links');
+  const zhDetailShareBtn=zhDetailLinks.children.find(child=>child.dataset?.testid==='copy-shop-link');
+  assert.equal(zhDetailShareBtn.textContent,'已複製連結','Language switch updates detail copied text to zh');
+  flushTimers();
+  assert.equal(zhDetailShareBtn.textContent,'複製店家連結','Detail share button resets to zh label');
+
+  const legacyRig=makePublicRig({
+    initialUrl:'http://fixture/?keyword=%E5%92%96%E5%95%A1&area=%E6%B2%96%E7%B9%A9&visit=invalid&visit_status=visited',
+    shops,
+    clipboard:null
+  });
+  await legacyRig.settle();
+  assert.equal(legacyRig.get('keyword').value,'咖啡','Legacy keyword hydrates input');
+  assert.equal(legacyRig.get('area').value,'沖繩','Unknown initial area is safely preserved in select');
+  assert.equal(legacyRig.get('visitStatus').value,'visited','Invalid visit falls back to valid visit_status');
+  for(const fn of legacyRig.get('copyShareLink').handlers.click||[])fn();
+  await legacyRig.settle();
+  assert.equal(legacyRig.get('shareStatus').hidden,false,'Missing clipboard reveals inline fallback status');
+  assert(legacyRig.get('shareStatus').textContent.includes('無法自動複製'),'Fallback status explains manual copy in zh');
+  for(const fn of legacyRig.langButtons[1].handlers.click||[])fn();
+  await legacyRig.settle();
+  assert(legacyRig.get('shareStatus').textContent.includes('自動コピーできませんでした'),'Fallback status switches to ja');
+
+  const rejectingRig=makePublicRig({
+    initialUrl:'http://fixture/?shop=1',
+    shops,
+    clipboard:{writeText:async()=>{throw new Error('denied');}}
+  });
+  await rejectingRig.settle();
+  const rejLinks=rejectingRig.get('detailContent').children.find(child=>child.className==='detail-links');
+  const rejBtn=rejLinks.children.find(child=>child.dataset?.testid==='copy-shop-link');
+  const rejStatus=rejLinks.children.find(child=>child.className==='share-status');
+  for(const fn of rejBtn.handlers.click||[])fn();
+  await rejectingRig.settle();
+  assert.equal(rejStatus.hidden,false,'Rejected clipboard reveals inline detail fallback status');
+  assert(rejStatus.textContent.includes('無法自動複製'),'Rejected clipboard shows zh fallback message');
+}
+
+(async()=>{await testAdmin();await testShared();await testPublic();await testPublicDeepLinkAndShare();console.log('PASS public deeplink & share: hydration, select preservation, URL sync, popstate, zh/ja copy & fallback');})().catch(error=>{console.error(error);process.exitCode=1;});
 
