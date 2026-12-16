@@ -192,6 +192,17 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 
 以上產生器只交由操作員執行，輸出不可貼到 git 或聊天。其他 keys 依 `.env.example` 保留／填妥既有值；檢查 Windows 絕對路徑是否需改成 VM 路徑，例如 `DB_PATH=restaurants.sqlite3`、`GOOGLE_SERVICE_ACCOUNT_FILE=service-account.json`。不要同時啟動 Windows 與 VM 的同一個 Discord bot。
 
+下列為選用功能設定，僅在 `.env`（mode `600`）填入實際值，切勿將 API key 或 webhook URL 貼入 git、工單或公開聊天：
+
+| 選用設定 | 用途與安全提醒 |
+| --- | --- |
+| `GOOGLE_MAPS_API_KEY` | 啟用 `/map` 原生 Google Maps JavaScript API（留空時自動退回內建互動地圖）；建議在 Google Cloud 限制 HTTP referrer（`https://discord-bottaberogudb.org/*`）與 Maps JavaScript API 權限。 |
+| `GOOGLE_MAPS_SERVER_API_KEY` | 伺服器端補抓座標使用（Places Essentials `places.location` 與 Geocoding API）；建議限制為 VM 固定 IP `8.235.87.216` 與對應 API，不要給前端瀏覽器使用。 |
+| `PATROL_LIMIT=8` | 選用定時巡檢 `patrol_runner.py` 單次最多巡檢的店家數（預設 `8`）。 |
+| `PATROL_DELAY_SECONDS=1.5` | 定時巡檢兩筆請求之間的間隔秒數（預設 `1.5`），維持低頻友善存取。 |
+| `PATROL_NOTIFY_CHANNEL_ID` | 選用；指定 Discord 頻道 ID 接收異常狀態巡檢摘要（閉店／搬遷／暫停刊登）。 |
+| `PATROL_DISCORD_WEBHOOK_URL` | 選用；以 Discord webhook URL 接收巡檢異常通知（視為密鑰保存於 `.env`，不可外流）。 |
+
 ## 7. 安裝 bot、admin、backup 的 systemd units
 
 admin 單元**已經**使用 `--host 127.0.0.1 --port 8000`，不需改成對外監聽。bot 和 admin 由程式載入工作目錄的 `.env`；備份單元透過 `EnvironmentFile` 載入同一份設定。
@@ -217,6 +228,26 @@ timer 使用 `OnCalendar=*-*-* 04:30:00 Asia/Tokyo` 並保留 `Persistent=true`�
 systemd-analyze calendar '*-*-* 04:30:00 Asia/Tokyo'
 systemctl list-timers --all discord-tabelog-backup.timer
 systemctl show discord-tabelog-backup.timer -p NextElapseUSecRealtime -p LastTriggerUSec
+```
+
+### 選用：安裝食べログ狀態定時巡檢單元（patrol timer）
+
+若要在 VM 上定期執行 `patrol_runner.py`（低頻檢查食べログ閉店／搬遷／暫停刊登並補齊座標與營業時間），可在上述四個核心單元之外另行安裝 `discord-tabelog-patrol.service` 與 `discord-tabelog-patrol.timer`。服務會以 `discordbot` 身分透過 `EnvironmentFile` 讀取 `.env` 中的 `PATROL_LIMIT`、`PATROL_DELAY_SECONDS`、`PATROL_NOTIFY_CHANNEL_ID`、`PATROL_DISCORD_WEBHOOK_URL` 與 `GOOGLE_MAPS_SERVER_API_KEY`：
+
+```bash
+cd /opt/discord-tabelog-bot
+sudo install -m 644 deploy/systemd/discord-tabelog-patrol.service /etc/systemd/system/
+sudo install -m 644 deploy/systemd/discord-tabelog-patrol.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now discord-tabelog-patrol.timer
+systemctl list-timers --all discord-tabelog-patrol.timer
+```
+
+若要立即手動測試一次巡檢並檢查結果，執行以下指令（`oneshot` 單元完成後為 `inactive (dead)` / `status=0/SUCCESS`）：
+
+```bash
+sudo systemctl start discord-tabelog-patrol.service
+sudo journalctl -u discord-tabelog-patrol.service -n 40 --no-pager
 ```
 
 ## 8. 必須透過 Caddy 提供公開 HTTPS
@@ -279,6 +310,7 @@ sudo ls -lh /opt/discord-tabelog-bot/backups
 - bot、admin、caddy 應為 active (running)，timer 為 active (waiting)。backup.service 是 oneshot，成功完成後 `inactive (dead)` / `status=0/SUCCESS` 正常，不會持續 running。
 - `ss` 應看到 admin 只在 `127.0.0.1:8000`；Caddy 的公開監聽為 80/443。將 SSH 與應用監聽對照第 1 節 GCP／主機防火牆，確認 8000 無對外規則。
 - 備份應產生非空 `.sqlite3`，NEXT 是 04:30 JST；日誌不應有讀取檔案權限或 OOM 問題。
+- 若已啟用選用的 `discord-tabelog-patrol.timer`，另確認 `systemctl list-timers --all discord-tabelog-patrol.timer` 有排程且 `sudo journalctl -u discord-tabelog-patrol.service -n 40 --no-pager` 無權限或網路錯誤。
 
 ### VM 本機與正式 HTTPS 分別測試
 
@@ -313,4 +345,4 @@ sudo systemctl restart discord-tabelog-bot.service discord-tabelog-admin.service
 sudo systemctl status discord-tabelog-bot.service discord-tabelog-admin.service --no-pager
 ```
 
-**每次 pull 後都重新啟動 bot 與 admin**；模板／靜態檔案已分離，僅重啟 bot 不足以讓 admin 完整載入更新。若 unit 檔有更新，重做第 7 節 install / daemon-reload，並執行 `sudo systemctl restart discord-tabelog-backup.timer` 套用新排程；若 Caddyfile 有更新，重做第 8 節 install / validate / reload。最後重跑第 9 節檢查，包含 NEXT、登入頁、圖片與靜態資源。
+**每次 pull 後都重新啟動 bot 與 admin**；模板／靜態檔案已分離，僅重啟 bot 不足以讓 admin 完整載入更新。若 unit 檔有更新，重做第 7 節 install / daemon-reload，並執行 `sudo systemctl restart discord-tabelog-backup.timer`（若有啟用巡檢排程，同步重啟 `discord-tabelog-patrol.timer`）套用新排程；若 Caddyfile 有更新，重做第 8 節 install / validate / reload。最後重跑第 9 節檢查，包含 NEXT、登入頁、圖片與靜態資源。
