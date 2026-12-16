@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Discord Tabelog status patrol twice weekly
+
+[Timer]
+OnCalendar=Wed,Sun *-*-* 05:15:00 Asia/Tokyo
+Persistent=true
+RandomizedDelaySec=15m
+Unit=discord-tabelog-patrol.service
+
+[Install]
+WantedBy=timers.target

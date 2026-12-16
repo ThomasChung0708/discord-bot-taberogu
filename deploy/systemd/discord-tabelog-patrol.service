@@ -1,0 +1,13 @@
+[Unit]
+Description=Run low-frequency Discord Tabelog status patrol
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=discordbot
+Group=discordbot
+WorkingDirectory=/opt/discord-tabelog-bot
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/opt/discord-tabelog-bot/.env
+ExecStart=/opt/discord-tabelog-bot/.venv/bin/python /opt/discord-tabelog-bot/patrol_runner.py
