@@ -611,6 +611,101 @@ class Wave6EndToEndDiscordTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("私人帳號或需登入", sent_text)
         self.assertTrue(interaction.followup.send.call_args.kwargs.get("ephemeral"))
 
+    async def test_login_walled_ig_with_discord_auto_unfurl_embed_makes_zero_openai_calls(self) -> None:
+        cases = [
+            ("zh_login_title_only", "登入 • Instagram", None),
+            ("bare_instagram_empty_desc", "Instagram", ""),
+            ("en_login_title_generic_desc", "Login • Instagram", "See Instagram photos and videos from..."),
+            ("zh_login_title_welcome_desc", "Log in • Instagram", "歡迎回到 Instagram。登入以查看親朋好友的近況。"),
+        ]
+        for label, title, description in cases:
+            with self.subTest(case=label):
+                msg = self.make_message(
+                    content=IG_LOGIN_WALL_URL,
+                    author_id=101,
+                    author_name="Mia",
+                    embeds=[make_embed(title=title, url=IG_LOGIN_WALL_URL, description=description)],
+                )
+                llm = MagicMock()
+                llm.chat.completions.create.side_effect = AssertionError(
+                    "OpenAI must not be called for login-walled IG auto-unfurl embed"
+                )
+
+                with patch.object(self.bot, "openai_client", llm), \
+                     patch.object(self.bot, "remember_chat_message", new=AsyncMock()), \
+                     patch.object(
+                         extractor.requests,
+                         "get",
+                         return_value=fake_html_response(IG_LOGIN_WALL_HTML, url=IG_LOGIN_WALL_URL),
+                     ):
+                    await self.bot.on_message(msg)
+                    msg.reply.assert_not_awaited()
+                    self.assertEqual(self.db.all(), [])
+
+                    interaction = self.make_interaction()
+                    await self.bot.save_restaurant_from_message.callback(interaction, msg)
+
+                llm.chat.completions.create.assert_not_called()
+                interaction.followup.send.assert_awaited_once()
+                sent_text = interaction.followup.send.call_args.args[0]
+                self.assertIn("這段我先不存：", sent_text)
+                self.assertIn("私人帳號或需登入", sent_text)
+                self.assertTrue(interaction.followup.send.call_args.kwargs.get("ephemeral"))
+
+        direct_llm = MagicMock()
+        direct_llm.chat.completions.create.side_effect = AssertionError(
+            "OpenAI must not be called when snippet only has IG URL and login-wall lines"
+        )
+        with patch.object(
+            extractor.requests,
+            "get",
+            return_value=fake_html_response(IG_LOGIN_WALL_HTML, url=IG_LOGIN_WALL_URL),
+        ):
+            direct_res = extractor.extract_restaurant(
+                client=direct_llm,
+                model="test-model",
+                messages=[
+                    extractor.MessageSnippet(
+                        author="Mia",
+                        content=f"{IG_LOGIN_WALL_URL}\n登入 • Instagram\nSee Instagram photos and videos from...",
+                        attachment_urls=[],
+                    )
+                ],
+            )
+        direct_llm.chat.completions.create.assert_not_called()
+        self.assertIsNone(direct_res.name)
+        self.assertEqual(direct_res.post_kind, "unidentifiable")
+
+        named_embed_msg = self.make_message(
+            content=IG_LOGIN_WALL_URL,
+            author_id=101,
+            author_name="Mia",
+            embeds=[make_embed(title="登入 • Instagram", url=IG_LOGIN_WALL_URL, description="中華ソバビリケン 浅草店")],
+        )
+        named_llm = fake_llm_client({
+            "post_kind": "single_restaurant",
+            "name": "中華ソバビリケン 浅草店",
+            "category": "拉麵",
+            "area": "浅草",
+            "address": None,
+            "comments": "淺草拉麵",
+            "keywords": ["拉麵"],
+            "reason": "Embed 描述含真實店名",
+        })
+        with patch.object(self.bot, "openai_client", named_llm), \
+             patch.object(self.bot, "remember_chat_message", new=AsyncMock()), \
+             patch.object(extractor, "find_tabelog_url_by_search", return_value=None), \
+             patch.object(extractor, "geocode_place_coordinates", return_value=None), \
+             patch.object(
+                 extractor.requests,
+                 "get",
+                 return_value=fake_html_response(IG_LOGIN_WALL_HTML, url=IG_LOGIN_WALL_URL),
+             ):
+            await self.bot.on_message(named_embed_msg)
+
+        named_llm.chat.completions.create.assert_called_once()
+        self.assertEqual([shop.name for shop in self.db.all()], ["中華ソバビリケン 浅草店"])
+
     async def test_multi_restaurant_roundup_rejected_even_if_llm_returns_name_and_bogus_names_blocked(self) -> None:
         roundup_html = """<!doctype html><html><head>
           <meta property="og:description" content="500 likes, 10 comments - tokyo_eats on March 5, 2025: &quot;東京拉麵必吃5選！1. 一蘭 2. 無敵家 3. 麵屋武藏&quot;." />

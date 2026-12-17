@@ -61,6 +61,7 @@ from extractor import (
     MessageSnippet, check_tabelog_status, extract_coordinates_from_google_maps_url,
     extract_restaurant, fetch_tabelog_coordinates, fetch_tabelog_price_info,
     find_google_maps_url, find_instagram_url, find_tabelog_url,
+    is_instagram_login_boilerplate, is_instagram_login_title,
 )
 from geo_search import extract_proximity_query
 from hours_parser import TOKYO_TZ, serialize_business_hours
@@ -646,16 +647,21 @@ def _serialize_message_embeds(message: object, *, base_content: str = "") -> tup
     seen_images: set[str] = set()
     for embed in getattr(message, "embeds", None) or ():
         title = getattr(embed, "title", None)
-        if isinstance(title, str) and title.strip():
-            text_lines.append(title.strip())
+        cleaned_title = title.strip() if isinstance(title, str) else ""
+        is_ig_login_embed = is_instagram_login_title(cleaned_title)
+        if cleaned_title and not is_ig_login_embed:
+            text_lines.append(cleaned_title)
         embed_url = getattr(embed, "url", None)
-        if isinstance(embed_url, str) and embed_url.strip():
-            cleaned_url = embed_url.strip()
-            if cleaned_url not in base_content and cleaned_url not in text_lines:
-                text_lines.append(cleaned_url)
+        cleaned_url = embed_url.strip() if isinstance(embed_url, str) else ""
+        if cleaned_url and cleaned_url not in base_content and cleaned_url not in text_lines:
+            text_lines.append(cleaned_url)
         description = getattr(embed, "description", None)
-        if isinstance(description, str) and description.strip():
-            text_lines.append(description.strip())
+        cleaned_desc = description.strip() if isinstance(description, str) else ""
+        if cleaned_desc and not (
+            (is_ig_login_embed or bool(find_instagram_url(cleaned_url)))
+            and is_instagram_login_boilerplate(cleaned_desc)
+        ):
+            text_lines.append(cleaned_desc)
         for field in getattr(embed, "fields", None) or ():
             fname = getattr(field, "name", None)
             fval = getattr(field, "value", None)

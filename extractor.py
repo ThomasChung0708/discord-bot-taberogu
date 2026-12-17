@@ -45,7 +45,17 @@ INSTAGRAM_HEADERS = {
     "Accept-Language": "zh-TW,ja;q=0.9,en;q=0.8",
 }
 INSTAGRAM_LOGIN_TITLE_RE = re.compile(
-    r"^(?:(?:登入|login|log\s*in)\s*[•·|-]\s*)?instagram(?:\s*[•·|-]\s*(?:登入|login|log\s*in))?$",
+    r"^(?:(?:登入|login|log\s*in)\s*[•·・|–—-]\s*)?instagram(?:\s*[•·・|–—-]\s*(?:登入|login|log\s*in))?$",
+    re.I,
+)
+INSTAGRAM_LOGIN_BOILERPLATE_RE = re.compile(
+    r"^(?:"
+    r"see\s+instagram\s+photos\s+and\s+videos(?:\s+from\b.*)?"
+    r"|welcome\s+back\s+to\s+instagram\b.*"
+    r"|create\s+an\s+account\s+or\s+log\s*in\s+to\s+instagram\b.*"
+    r"|歡迎回到\s*instagram.*"
+    r"|建立帳號或登入\s*instagram.*"
+    r")$",
     re.I,
 )
 INSTAGRAM_STATS_WRAPPER_RE = re.compile(
@@ -377,7 +387,7 @@ def fetch_instagram_post_info(url: str | None, *, timeout: int = 8) -> Instagram
     author_hint = authors[0] if authors else None
 
     title_for_gate = (og_title or page_title or "").strip()
-    if not caption or (title_for_gate and INSTAGRAM_LOGIN_TITLE_RE.fullmatch(title_for_gate)):
+    if not caption or is_instagram_login_title(title_for_gate):
         return InstagramPostInfo(url=safe_url, caption=None, login_walled=True)
 
     image_url = sanitize_url(og_image, image=True) if og_image else None
@@ -1383,9 +1393,34 @@ def google_maps_search_url(name: str, area: str | None = None) -> str:
     return f"https://www.google.com/maps/search/?api=1&query={quote_plus(query)}"
 
 
+def is_instagram_login_title(value: str | None) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return cleaned.lower() in BOGUS_RESTAURANT_NAMES or bool(INSTAGRAM_LOGIN_TITLE_RE.fullmatch(cleaned))
+
+
+def is_instagram_login_boilerplate(value: str | None) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return bool(INSTAGRAM_LOGIN_BOILERPLATE_RE.fullmatch(cleaned))
+
+
 def _has_substantive_text_without_urls(text: str) -> bool:
-    without_urls = URL_IN_TEXT_RE.sub(" ", text or "")
-    return bool(re.sub(r"[\s<>()\[\]{}.,;:!?！？。、「」『』/\\|·•\-–—]+", "", without_urls))
+    for raw_line in (text or "").splitlines():
+        without_urls = URL_IN_TEXT_RE.sub(" ", raw_line).strip()
+        if not without_urls:
+            continue
+        if is_instagram_login_title(without_urls) or is_instagram_login_boilerplate(without_urls):
+            continue
+        if re.sub(r"[\s<>()\[\]{}.,;:!?！？。、「」『』/\\|·•\-–—]+", "", without_urls):
+            return True
+    return False
 
 
 def _is_bogus_restaurant_name(value: str | None) -> bool:
@@ -1394,9 +1429,9 @@ def _is_bogus_restaurant_name(value: str | None) -> bool:
     cleaned = value.strip()
     if not cleaned:
         return True
-    lowered = cleaned.lower()
-    if lowered in BOGUS_RESTAURANT_NAMES or INSTAGRAM_LOGIN_TITLE_RE.fullmatch(cleaned):
+    if is_instagram_login_title(cleaned):
         return True
+    lowered = cleaned.lower()
     if re.match(r"^(?:https?://|www\.)", lowered):
         return True
     if re.fullmatch(r"@[A-Za-z0-9._-]+", cleaned):
