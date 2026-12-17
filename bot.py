@@ -60,7 +60,8 @@ from db import (
 from extractor import (
     MessageSnippet, check_tabelog_status, extract_coordinates_from_google_maps_url,
     extract_restaurant, fetch_tabelog_coordinates, fetch_tabelog_price_info,
-    find_google_maps_url, find_tabelog_url,
+    find_google_maps_url, find_instagram_url, find_tabelog_url,
+    is_instagram_login_boilerplate, is_instagram_login_title,
 )
 from geo_search import extract_proximity_query
 from hours_parser import TOKYO_TZ, serialize_business_hours
@@ -570,12 +571,16 @@ async def on_ready() -> None:
 
 @client.event
 async def on_message(message: discord.Message) -> None:
-    if message.author.bot or not client.user:
+    if not client.user or is_own_bot_message(message):
         return
     if not is_allowed_text_channel(message):
         return
+    if getattr(message.author, "bot", False):
+        if AUTO_SAVE_RESTAURANT_LINKS and message_has_restaurant_candidate(message):
+            await auto_save_restaurant_from_message(message)
+        return
     keyword = re.sub(rf"<@!?{client.user.id}>", "", message.content).strip()
-    if AUTO_SAVE_RESTAURANT_LINKS and has_restaurant_link(message.content):
+    if AUTO_SAVE_RESTAURANT_LINKS and message_has_restaurant_candidate(message):
         await remember_chat_message(message)
         await auto_save_restaurant_from_message(message)
         return
@@ -630,8 +635,69 @@ async def on_message(message: discord.Message) -> None:
     await route_mention_text(message, keyword, context=context)
 
 
+def is_own_bot_message(message: object) -> bool:
+    bot_id = getattr(client.user, "id", None) if client.user is not None else None
+    author_id = getattr(getattr(message, "author", None), "id", None)
+    return bot_id is not None and author_id == bot_id
+
+
+def _serialize_message_embeds(message: object, *, base_content: str = "") -> tuple[list[str], list[str]]:
+    text_lines: list[str] = []
+    image_urls: list[str] = []
+    seen_images: set[str] = set()
+    for embed in getattr(message, "embeds", None) or ():
+        title = getattr(embed, "title", None)
+        cleaned_title = title.strip() if isinstance(title, str) else ""
+        is_ig_login_embed = is_instagram_login_title(cleaned_title)
+        if cleaned_title and not is_ig_login_embed:
+            text_lines.append(cleaned_title)
+        embed_url = getattr(embed, "url", None)
+        cleaned_url = embed_url.strip() if isinstance(embed_url, str) else ""
+        if cleaned_url and cleaned_url not in base_content and cleaned_url not in text_lines:
+            text_lines.append(cleaned_url)
+        description = getattr(embed, "description", None)
+        cleaned_desc = description.strip() if isinstance(description, str) else ""
+        if cleaned_desc and not (
+            (is_ig_login_embed or bool(find_instagram_url(cleaned_url)))
+            and is_instagram_login_boilerplate(cleaned_desc)
+        ):
+            text_lines.append(cleaned_desc)
+        for field in getattr(embed, "fields", None) or ():
+            fname = getattr(field, "name", None)
+            fval = getattr(field, "value", None)
+            name_text = fname.strip() if isinstance(fname, str) else ""
+            val_text = fval.strip() if isinstance(fval, str) else ""
+            if name_text and val_text:
+                text_lines.append(f"{name_text}: {val_text}")
+            elif val_text:
+                text_lines.append(val_text)
+            elif name_text:
+                text_lines.append(name_text)
+        image = getattr(embed, "image", None)
+        thumb = getattr(embed, "thumbnail", None)
+        for candidate in (
+            getattr(image, "url", None),
+            getattr(image, "proxy_url", None),
+            getattr(thumb, "url", None),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                cleaned_img = candidate.strip()
+                if cleaned_img not in seen_images:
+                    seen_images.add(cleaned_img)
+                    image_urls.append(cleaned_img)
+    return text_lines, image_urls
+
+
 def has_restaurant_link(text: str) -> bool:
-    return bool(find_tabelog_url(text) or find_google_maps_url(text))
+    return bool(find_tabelog_url(text) or find_google_maps_url(text) or find_instagram_url(text))
+
+
+def message_has_restaurant_candidate(message: discord.Message) -> bool:
+    content = getattr(message, "content", None) or ""
+    if has_restaurant_link(content):
+        return True
+    embed_lines, _ = _serialize_message_embeds(message, base_content=content)
+    return bool(embed_lines and has_restaurant_link("\n".join(embed_lines)))
 
 
 def is_allowed_channel_object(channel: object) -> bool:
@@ -668,6 +734,12 @@ async def auto_save_restaurant_from_message(message: discord.Message) -> None:
     if not snippets:
         return
 
+    content = getattr(message, "content", None) or ""
+    has_direct_restaurant_url = (
+        not getattr(getattr(message, "author", None), "bot", False)
+        and bool(find_tabelog_url(content) or find_google_maps_url(content))
+    )
+
     try:
         result = await asyncio.to_thread(
             extract_restaurant,
@@ -677,17 +749,19 @@ async def auto_save_restaurant_from_message(message: discord.Message) -> None:
         )
     except Exception as exc:
         print(f"auto_save_restaurant failed: {exc}")
-        await message.reply(
-            "我看到餐廳連結了，但剛剛自動保存失敗。可以稍後再試，或用右鍵「保存餐廳資訊」。",
-            mention_author=False,
-        )
+        if has_direct_restaurant_url:
+            await message.reply(
+                "我看到餐廳連結了，但剛剛自動保存失敗。可以稍後再試，或用右鍵「保存餐廳資訊」。",
+                mention_author=False,
+            )
         return
 
-    if not result.name:
-        await message.reply(
-            "我看到餐廳連結了，但抓不到店名，所以先不自動保存。",
-            mention_author=False,
-        )
+    if not result.name or getattr(result, "post_kind", "single_restaurant") != "single_restaurant":
+        if has_direct_restaurant_url:
+            await message.reply(
+                "我看到餐廳連結了，但抓不到店名，所以先不自動保存。",
+                mention_author=False,
+            )
         return
 
     restaurant_id, restaurant = _store_extracted_restaurant(
@@ -772,9 +846,9 @@ async def save_extracted_restaurant(
         )
         return
 
-    if not result.name:
+    if not result.name or getattr(result, "post_kind", "single_restaurant") != "single_restaurant":
         await interaction.followup.send(
-            f"這段我先不存：{result.reason or '找不到餐廳名稱或食べログ資訊。'}",
+            f"這段我先不存：{result.reason or '找不到單一餐廳資訊。'}",
             ephemeral=True,
         )
         return
@@ -797,15 +871,22 @@ async def save_extracted_restaurant(
 async def snippets_for_target_message(message: discord.Message) -> list[MessageSnippet]:
     messages: list[discord.Message] = []
     referenced = await fetch_referenced_message(message)
-    if referenced and not referenced.author.bot:
+    if (
+        referenced
+        and not is_own_bot_message(referenced)
+        and (
+            not getattr(getattr(referenced, "author", None), "bot", False)
+            or message_has_restaurant_candidate(referenced)
+        )
+    ):
         messages.append(referenced)
-    if not message.author.bot:
+    if not is_own_bot_message(message):
         messages.append(message)
     return [message_to_snippet(msg) for msg in messages]
 
 
 async def fetch_referenced_message(message: discord.Message) -> discord.Message | None:
-    reference = message.reference
+    reference = getattr(message, "reference", None)
     if not reference or not reference.message_id:
         return None
     if isinstance(reference.resolved, discord.Message):
@@ -820,10 +901,30 @@ async def fetch_referenced_message(message: discord.Message) -> discord.Message 
 
 
 def message_to_snippet(message: discord.Message) -> MessageSnippet:
+    base_content = getattr(message, "content", None) or ""
+    embed_lines, embed_images = _serialize_message_embeds(message, base_content=base_content)
+    if embed_lines:
+        embed_text = "\n".join(embed_lines)
+        content = f"{base_content}\n{embed_text}" if base_content.strip() else embed_text
+    else:
+        content = base_content
+    attachment_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for attachment in getattr(message, "attachments", None) or ():
+        url = getattr(attachment, "url", None)
+        if isinstance(url, str) and url.strip() and url.strip() not in seen_urls:
+            seen_urls.add(url.strip())
+            attachment_urls.append(url.strip())
+    for url in embed_images:
+        if url not in seen_urls:
+            seen_urls.add(url)
+            attachment_urls.append(url)
+    author_obj = getattr(message, "author", None)
+    author_name = getattr(author_obj, "display_name", None) or str(author_obj or "")
     return MessageSnippet(
-        author=message.author.display_name,
-        content=message.content,
-        attachment_urls=[attachment.url for attachment in message.attachments],
+        author=author_name,
+        content=content,
+        attachment_urls=attachment_urls,
     )
 
 
