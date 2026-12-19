@@ -7,6 +7,7 @@ from collections import OrderedDict
 import csv
 from dataclasses import replace
 import datetime as dt
+import inspect
 import io
 import os
 from pathlib import Path
@@ -676,8 +677,9 @@ def _serialize_message_embeds(message: object, *, base_content: str = "") -> tup
         image = getattr(embed, "image", None)
         thumb = getattr(embed, "thumbnail", None)
         for candidate in (
-            getattr(image, "url", None),
             getattr(image, "proxy_url", None),
+            getattr(image, "url", None),
+            getattr(thumb, "proxy_url", None),
             getattr(thumb, "url", None),
         ):
             if isinstance(candidate, str) and candidate.strip():
@@ -729,6 +731,39 @@ async def reject_disallowed_interaction_channel(interaction: discord.Interaction
     return True
 
 
+UNFURL_POLL_DELAYS = (1.5, 2.0, 2.5)
+
+
+async def _refetch_message_with_embeds(
+    message: discord.Message,
+    *,
+    delays: tuple[float, ...] | list[float] | None = None,
+) -> discord.Message:
+    if getattr(message, "embeds", None):
+        return message
+    message_id = getattr(message, "id", None)
+    channel = getattr(message, "channel", None)
+    fetch_message = getattr(channel, "fetch_message", None)
+    if message_id is None or not callable(fetch_message):
+        return message
+
+    poll_delays = UNFURL_POLL_DELAYS if delays is None else delays
+    latest = message
+    for delay in poll_delays:
+        await asyncio.sleep(delay)
+        try:
+            fetched = fetch_message(message_id)
+            if inspect.isawaitable(fetched):
+                fetched = await fetched
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException, OSError):
+            return latest
+        if fetched is not None:
+            latest = fetched
+            if getattr(fetched, "embeds", None):
+                return fetched
+    return latest
+
+
 async def auto_save_restaurant_from_message(message: discord.Message) -> None:
     snippets = await snippets_for_target_message(message)
     if not snippets:
@@ -756,7 +791,34 @@ async def auto_save_restaurant_from_message(message: discord.Message) -> None:
             )
         return
 
-    if not result.name or getattr(result, "post_kind", "single_restaurant") != "single_restaurant":
+    post_kind = getattr(result, "post_kind", "single_restaurant")
+    if (
+        (not result.name or post_kind != "single_restaurant")
+        and not getattr(message, "embeds", None)
+        and has_restaurant_link(content)
+    ):
+        refetched = await _refetch_message_with_embeds(message)
+        if getattr(refetched, "embeds", None):
+            retry_snippets = await snippets_for_target_message(refetched)
+            if retry_snippets:
+                try:
+                    result = await asyncio.to_thread(
+                        extract_restaurant,
+                        client=openai_client,
+                        model=OPENAI_MODEL,
+                        messages=retry_snippets,
+                    )
+                    post_kind = getattr(result, "post_kind", "single_restaurant")
+                except Exception as exc:
+                    print(f"auto_save_restaurant failed: {exc}")
+                    if has_direct_restaurant_url:
+                        await message.reply(
+                            "我看到餐廳連結了，但剛剛自動保存失敗。可以稍後再試，或用右鍵「保存餐廳資訊」。",
+                            mention_author=False,
+                        )
+                    return
+
+    if not result.name or post_kind != "single_restaurant":
         if has_direct_restaurant_url:
             await message.reply(
                 "我看到餐廳連結了，但抓不到店名，所以先不自動保存。",

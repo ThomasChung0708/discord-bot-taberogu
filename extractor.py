@@ -175,6 +175,8 @@ CACHEABLE_IMAGE_HOST_SUFFIXES = (
     "cdninstagram.com",
     "fbcdn.net",
     "public.blob.vercel-storage.com",
+    "storage.googleapis.com",
+    "discordapp.net",
 )
 NON_IMAGE_DOCUMENT_EXTENSIONS = (
     ".pdf",
@@ -280,6 +282,16 @@ class TabelogStatusResult:
     status: str
     badge_text: str | None = None
     relocated_url: str | None = None
+
+
+@dataclass(frozen=True)
+class GooglePlaceDetails:
+    """Google Places API (New) 查詢到的座標、地圖連結與營業時間。"""
+
+    latitude: float | None = None
+    longitude: float | None = None
+    google_maps_url: str | None = None
+    business_hours_text: str | None = None
 
 
 def find_tabelog_url(text: str) -> str | None:
@@ -893,6 +905,33 @@ def fetch_tabelog_title(url: str | None) -> str | None:
     return _parse_tabelog_title_from_soup(soup) if soup is not None else None
 
 
+TABELOG_TITLE_STATUS_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("【移転】", "relocated"),
+    ("【閉店】", "closed"),
+    ("【掲載保留】", "paused"),
+)
+TABELOG_PREVIEW_TITLE_RE = re.compile(
+    r"^(?P<name>.+?)\s*[（(](?P<inside>[^）)/]+/[^）)]+)[）)](?:\s*-\s*食べログ)?\s*$"
+)
+
+
+def _strip_tabelog_title_status_prefix(text: str | None) -> tuple[str, str | None]:
+    cleaned = (text or "").strip()
+    inferred_status: str | None = None
+    while cleaned:
+        matched = False
+        for prefix, status in TABELOG_TITLE_STATUS_PREFIXES:
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :].strip()
+                if inferred_status is None:
+                    inferred_status = status
+                matched = True
+                break
+        if not matched:
+            break
+    return cleaned, inferred_status
+
+
 def parse_tabelog_title(title: str | None) -> tuple[str | None, str | None, str | None]:
     """Return restaurant name, area, and category from a Tabelog page title."""
 
@@ -900,7 +939,13 @@ def parse_tabelog_title(title: str | None) -> tuple[str | None, str | None, str 
         return None, None, None
 
     cleaned = re.sub(r"\s*-\s*食べログ\s*$", "", title).strip()
-    match = re.match(r"^(?P<name>.+?)\s*[（(](?P<inside>[^）)]+)[）)]", cleaned)
+    cleaned, _ = _strip_tabelog_title_status_prefix(cleaned)
+    if not cleaned:
+        return None, None, None
+
+    match = re.match(r"^(?P<name>.+?)\s*[（(](?P<inside>[^）)]+)[）)]\s*$", cleaned)
+    if not match:
+        match = re.match(r"^(?P<name>.+?)\s*[（(](?P<inside>[^）)]+)[）)]", cleaned)
     if not match:
         return cleaned or None, None, None
 
@@ -915,6 +960,19 @@ def parse_tabelog_title(title: str | None) -> tuple[str | None, str | None, str 
     else:
         area = inside or None
     return name, area, category
+
+
+def _find_tabelog_preview_title_in_text(text: str) -> str | None:
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or URL_IN_TEXT_RE.search(line) or line.startswith("■"):
+            continue
+        if not TABELOG_PREVIEW_TITLE_RE.match(line):
+            continue
+        name, area, category = parse_tabelog_title(line)
+        if name and area and category and not _is_bogus_restaurant_name(name):
+            return line
+    return None
 
 
 def fetch_tabelog_image_url(url: str | None) -> str | None:
@@ -1010,7 +1068,9 @@ def normalize_business_hours_text(text: str) -> str:
     return "\n".join(cleaned)[:800]
 
 
-PRICE_RE = re.compile(r"￥\s*[\d,]+\s*未満|￥\s*[\d,]+(?:\s*[～〜-]\s*￥?\s*[\d,]+)?")
+PRICE_RE = re.compile(
+    r"[￥¥]\s*[\d,]+\s*未満|[￥¥]\s*[\d,]+(?:\s*[～〜-]\s*[￥¥]?\s*[\d,]+)?|[～〜]\s*[￥¥]\s*[\d,]+"
+)
 
 
 def find_price_near_label(text: str, labels: list[str]) -> str | None:
@@ -1027,8 +1087,48 @@ def find_price_near_label(text: str, labels: list[str]) -> str | None:
     return None
 
 
+def _parse_tabelog_price_info_from_text(text: str) -> PriceInfo:
+    if not text or "予算" not in text:
+        return PriceInfo()
+    segments = [segment.strip() for segment in re.split(r"[\r\n■]+", text) if segment.strip()]
+    dinner_text: str | None = None
+    lunch_text: str | None = None
+    for segment in segments:
+        if "予算" not in segment:
+            continue
+        for part in re.split(r"(?=予算\s*[（(])", segment):
+            part = part.strip()
+            if not part or "予算" not in part:
+                continue
+            match = PRICE_RE.search(part)
+            if not match:
+                continue
+            price = normalize_price_text(match.group(0))
+            if not dinner_text and any(label in part for label in ("夜", "ディナー", "Dinner")):
+                dinner_text = price
+            elif not lunch_text and any(label in part for label in ("昼", "ランチ", "Lunch")):
+                lunch_text = price
+
+    lunch_min, lunch_max = parse_budget_range(lunch_text)
+    dinner_min, dinner_max = parse_budget_range(dinner_text)
+    updated_at = (
+        datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if (lunch_text or dinner_text)
+        else None
+    )
+    return PriceInfo(
+        lunch_budget_text=lunch_text,
+        lunch_budget_min=lunch_min,
+        lunch_budget_max=lunch_max,
+        dinner_budget_text=dinner_text,
+        dinner_budget_min=dinner_min,
+        dinner_budget_max=dinner_max,
+        price_updated_at=updated_at,
+    )
+
+
 def parse_budget_range(text: str | None) -> tuple[int | None, int | None]:
-    """把 '￥1,000～￥1,999' 解析成 (1000, 1999)。"""
+    """把 '￥1,000～￥1,999' 解析成 (1000, 1999)，'～￥999' 解析成 (0, 999)。"""
 
     if not text:
         return None, None
@@ -1038,6 +1138,8 @@ def parse_budget_range(text: str | None) -> tuple[int | None, int | None]:
     if len(numbers) >= 2:
         return numbers[0], numbers[1]
     if len(numbers) == 1:
+        if text.lstrip().startswith(("～", "〜")):
+            return 0, numbers[0]
         return numbers[0], None
     return None, None
 
@@ -1173,6 +1275,109 @@ def geocode_place_coordinates(
     except (requests.RequestException, ValueError, TypeError):
         return None
     return None
+
+
+GOOGLE_PLACES_DETAILS_FIELD_MASK = (
+    "places.location,places.googleMapsUri,places.regularOpeningHours.weekdayDescriptions"
+)
+GOOGLE_PLACES_BASIC_FIELD_MASK = "places.location,places.googleMapsUri"
+
+
+def _parse_google_place_details_payload(payload: object) -> GooglePlaceDetails | None:
+    if not isinstance(payload, dict):
+        return None
+    for place in payload.get("places") or ():
+        if not isinstance(place, dict):
+            continue
+        loc = place.get("location")
+        coords = (
+            _validate_coordinates(loc.get("latitude"), loc.get("longitude"))
+            if isinstance(loc, dict)
+            else None
+        )
+        raw_uri = place.get("googleMapsUri")
+        maps_url = sanitize_url(raw_uri) if isinstance(raw_uri, str) else None
+        hours_obj = place.get("regularOpeningHours")
+        weekday_descriptions = (
+            hours_obj.get("weekdayDescriptions") if isinstance(hours_obj, dict) else None
+        )
+        hours_text: str | None = None
+        if isinstance(weekday_descriptions, list):
+            lines = [
+                str(item).strip()
+                for item in weekday_descriptions
+                if isinstance(item, str) and item.strip()
+            ]
+            if lines:
+                normalized = normalize_business_hours_text("\n".join(lines))
+                hours_text = normalized or None
+        if coords is not None or maps_url or hours_text:
+            return GooglePlaceDetails(
+                latitude=coords[0] if coords is not None else None,
+                longitude=coords[1] if coords is not None else None,
+                google_maps_url=maps_url,
+                business_hours_text=hours_text,
+            )
+    return None
+
+
+def fetch_google_place_details(
+    query: str | None,
+    *,
+    api_key: str | None = None,
+    timeout: int = 8,
+) -> GooglePlaceDetails | None:
+    """Query Google Places Text Search (New) for coordinates, Maps URI, and opening hours."""
+
+    resolved_key = (os.getenv("GOOGLE_MAPS_SERVER_API_KEY", "") if api_key is None else api_key).strip()
+    cleaned_query = re.sub(r"\s+", " ", str(query or "")).strip()
+    if not resolved_key or not cleaned_query:
+        return None
+
+    details: GooglePlaceDetails | None = None
+    for field_mask in (GOOGLE_PLACES_DETAILS_FIELD_MASK, GOOGLE_PLACES_BASIC_FIELD_MASK):
+        try:
+            resp = requests.post(
+                "https://places.googleapis.com/v1/places:searchText",
+                headers={
+                    "X-Goog-Api-Key": resolved_key,
+                    "X-Goog-FieldMask": field_mask,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "textQuery": cleaned_query,
+                    "regionCode": "JP",
+                    "languageCode": "ja",
+                },
+                timeout=timeout,
+            )
+            status_code = getattr(resp, "status_code", 200)
+            if isinstance(status_code, int) and status_code >= 400:
+                continue
+            details = _parse_google_place_details_payload(resp.json())
+            break
+        except (requests.RequestException, ValueError, TypeError):
+            break
+
+    if details is None or details.latitude is None or details.longitude is None:
+        fallback_coords = geocode_place_coordinates(
+            cleaned_query,
+            api_key=resolved_key,
+            timeout=timeout,
+        )
+        if fallback_coords is not None:
+            details = GooglePlaceDetails(
+                latitude=fallback_coords[0],
+                longitude=fallback_coords[1],
+                google_maps_url=details.google_maps_url if details else None,
+                business_hours_text=details.business_hours_text if details else None,
+            )
+
+    return details
+
+
+_ORIG_GEOCODE_PLACE_COORDINATES = geocode_place_coordinates
+_ORIG_FETCH_GOOGLE_PLACE_DETAILS = fetch_google_place_details
 
 
 def resolve_google_maps_url(url: str | None, timeout: int = 8) -> str | None:
@@ -1514,7 +1719,10 @@ def extract_restaurant(
         tabelog_title = _parse_tabelog_title_from_soup(soup) if soup is not None else None
     else:
         tabelog_title = fetch_tabelog_title(tabelog_url)
+    if tabelog_url and not tabelog_title:
+        tabelog_title = _find_tabelog_preview_title_in_text(combined)
     tabelog_title_name, tabelog_title_area, tabelog_title_category = parse_tabelog_title(tabelog_title)
+    _, tabelog_title_status = _strip_tabelog_title_status_prefix(tabelog_title)
 
     prompt: dict[str, object] = {
         "messages": plain_messages,
@@ -1569,6 +1777,10 @@ def extract_restaurant(
     name = _clean_optional(data.get("name"))
     if _is_bogus_restaurant_name(name):
         name = None
+    name_status: str | None = None
+    if name:
+        cleaned_name, name_status = _strip_tabelog_title_status_prefix(name)
+        name = cleaned_name or None
     if not name and post_kind == "single_restaurant":
         name = google_maps_place_name or tabelog_title_name
     if _is_bogus_restaurant_name(name):
@@ -1610,6 +1822,15 @@ def extract_restaurant(
         price_info = _parse_tabelog_price_info_from_soup(soup) if soup is not None else PriceInfo()
     else:
         price_info = fetch_tabelog_price_info(tabelog_url)
+    if (
+        tabelog_url
+        and not price_info.price_updated_at
+        and not price_info.lunch_budget_text
+        and not price_info.dinner_budget_text
+    ):
+        preview_price = _parse_tabelog_price_info_from_text(combined)
+        if preview_price.price_updated_at:
+            price_info = preview_price
     if fetch_tabelog_business_hours is _ORIG_FETCH_TABELOG_BUSINESS_HOURS:
         soup = get_tabelog_soup(tabelog_url)
         hours_info = _parse_tabelog_business_hours_from_soup(soup) if soup is not None else BusinessHoursInfo()
@@ -1638,20 +1859,48 @@ def extract_restaurant(
     if coords is None and not short_gmaps_fetched and google_maps_url and _is_short_google_maps_url(google_maps_url):
         resolved_google_maps_url = resolve_google_maps_url(google_maps_url) or google_maps_url
         coords = extract_coordinates_from_google_maps_url(resolved_google_maps_url)
-    if coords is None:
-        geocode_query = extract_google_maps_query(resolved_google_maps_url) or (
-            f"{name} {address}".strip()
-            if name and address
-            else (f"{name} {area or ''}".strip() if name else None)
+    place_query = extract_google_maps_query(resolved_google_maps_url) or (
+        f"{name} {address}".strip()
+        if name and address
+        else (f"{name} {area or ''}".strip() if name else None)
+    )
+    use_custom_place_details = fetch_google_place_details is not _ORIG_FETCH_GOOGLE_PLACE_DETAILS
+    use_custom_geocode = geocode_place_coordinates is not _ORIG_GEOCODE_PLACE_COORDINATES
+    if place_query:
+        should_fetch_place_details = (
+            use_custom_place_details
+            and (coords is None or not google_maps_url or not hours_info.business_hours_text)
+        ) or (
+            not use_custom_place_details
+            and not use_custom_geocode
+            and not google_maps_url
+            and (coords is None or not hours_info.business_hours_text)
         )
-        if geocode_query:
-            coords = geocode_place_coordinates(geocode_query)
+        if should_fetch_place_details:
+            place_details = fetch_google_place_details(place_query)
+            if place_details is not None:
+                if coords is None and place_details.latitude is not None and place_details.longitude is not None:
+                    coords = (place_details.latitude, place_details.longitude)
+                if not google_maps_url and place_details.google_maps_url:
+                    google_url = place_details.google_maps_url
+                if not hours_info.business_hours_text and place_details.business_hours_text:
+                    hours_info = BusinessHoursInfo(
+                        business_hours_text=place_details.business_hours_text,
+                        business_hours_updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    )
+            if coords is None and use_custom_place_details:
+                coords = geocode_place_coordinates(place_query)
+        elif coords is None:
+            coords = geocode_place_coordinates(place_query)
     latitude, longitude = coords if coords is not None else (None, None)
 
+    inferred_title_status = tabelog_title_status or name_status
     tabelog_soup = fetched_soups.get(tabelog_url) if tabelog_url else None
     if tabelog_soup is not None:
         parsed_status = _parse_tabelog_status_from_soup(tabelog_soup, source_url=tabelog_url).status
         tabelog_status = parsed_status if parsed_status in {"closed", "relocated", "paused"} else "open"
+    elif tabelog_url and inferred_title_status in {"closed", "relocated", "paused"}:
+        tabelog_status = inferred_title_status
     else:
         tabelog_status = "open"
 
