@@ -230,6 +230,57 @@ systemctl list-timers --all discord-tabelog-backup.timer
 systemctl show discord-tabelog-backup.timer -p NextElapseUSecRealtime -p LastTriggerUSec
 ```
 
+### 選用：Google Cloud Storage（GCS）異地備份與自動輪替
+
+VM 預設的 GCE metadata scope 為 `devstorage.read_only`，無法用 VM 預設憑證直接透過 `gsutil` 寫入 GCS。`backup_db.py` 改以既有的 `GOOGLE_SERVICE_ACCOUNT_FILE`（或 `BACKUP_GCS_CREDENTIALS_FILE`）透過 GCS 官方 JSON API 串流上傳 `.sqlite3` 與 `uploads_*.tar.gz`，並自動保留最新 N 份、刪除過舊版本。
+
+1. 在 Cloud Shell 或本機已授權的 `gcloud` 建立私有 bucket（開啟公開存取防護與 uniform bucket-level access），並設定 35 天生命週期保險規則，最後只對該 bucket 授予 bot service account `roles/storage.objectAdmin`：
+
+```bash
+export BUCKET_NAME="<your-private-backup-bucket>"
+export PROJECT_ID="lilith-496215"
+export BOT_SA="<bot-service-account>@${PROJECT_ID}.iam.gserviceaccount.com"
+
+gcloud storage buckets create "gs://${BUCKET_NAME}" \
+  --project="${PROJECT_ID}" \
+  --location="us-west1" \
+  --uniform-bucket-level-access \
+  --public-access-prevention
+
+cat <<'EOF' > /tmp/gcs-backup-lifecycle.json
+{
+  "rule": [
+    {
+      "action": {"type": "Delete"},
+      "condition": {"age": 35}
+    }
+  ]
+}
+EOF
+gcloud storage buckets update "gs://${BUCKET_NAME}" --lifecycle-file=/tmp/gcs-backup-lifecycle.json
+rm -f /tmp/gcs-backup-lifecycle.json
+
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
+  --member="serviceAccount:${BOT_SA}" \
+  --role="roles/storage.objectAdmin"
+```
+
+2. 在 VM 的 `/opt/discord-tabelog-bot/.env`（維持 mode `600`，不要把私鑰或 token 貼入 git）加入或更新以下設定；`BACKUP_GCS_CREDENTIALS_FILE` 留空時會沿用 `GOOGLE_SERVICE_ACCOUNT_FILE`：
+
+```dotenv
+BACKUP_GCS_BUCKET=<your-private-backup-bucket>
+BACKUP_GCS_PREFIX=tabelog-backups
+BACKUP_GCS_KEEP=30
+BACKUP_GCS_CREDENTIALS_FILE=
+```
+
+3. 立即手動觸發一次備份並確認日誌已輸出 `gs://` 上傳 URI：
+
+```bash
+sudo systemctl start discord-tabelog-backup.service
+sudo journalctl -u discord-tabelog-backup.service -n 40 --no-pager
+```
+
 ### 選用：安裝食べログ狀態定時巡檢單元（patrol timer）
 
 若要在 VM 上定期執行 `patrol_runner.py`（低頻檢查食べログ閉店／搬遷／暫停刊登並補齊座標與營業時間），可在上述四個核心單元之外另行安裝 `discord-tabelog-patrol.service` 與 `discord-tabelog-patrol.timer`。服務會以 `discordbot` 身分透過 `EnvironmentFile` 讀取 `.env` 中的 `PATROL_LIMIT`、`PATROL_DELAY_SECONDS`、`PATROL_NOTIFY_CHANNEL_ID`、`PATROL_DISCORD_WEBHOOK_URL` 與 `GOOGLE_MAPS_SERVER_API_KEY`：
