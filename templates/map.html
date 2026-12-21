@@ -48,6 +48,15 @@
 <a class="button-link map-jump" href="#mapIndexTitle">
 <span data-zh="跳至店家索引" data-ja="お店の索引へ">跳至店家索引</span>
 </a>
+<div id="mapShortlistBar" class="shortlist-bar" role="region" aria-label="候選清單" hidden>
+<p id="mapShortlistCount" class="shortlist-count" role="status" aria-live="polite"></p>
+<div class="shortlist-actions">
+<button id="copyMapShortlistLink" class="map-control share-button" type="button" data-zh="複製候選地圖連結" data-ja="候補地図リンクをコピー">複製候選地圖連結</button>
+<a id="backToShortlistList" class="button-link map-control" href="/" data-zh="回清單檢視" data-ja="一覧で見る">回清單檢視</a>
+<button id="clearMapShortlist" class="map-control shortlist-clear" type="button" data-zh="顯示全部店家" data-ja="すべてのお店を表示">顯示全部店家</button>
+</div>
+<span id="mapShortlistShareStatus" class="share-status" role="status" aria-live="polite" hidden></span>
+</div>
 <div class="map-layout">
 <section class="map-stage" aria-label="Interactive Map">
 <div id="selectedShop" class="selected-shop" tabindex="-1" hidden aria-live="polite">

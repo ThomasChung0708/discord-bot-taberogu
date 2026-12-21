@@ -6,19 +6,57 @@
   const MAX_ZOOM = 18;
   const TILE_SIZE = 256;
   const MAX_LAT = 85.05112878;
+  const MAX_SHORTLIST_IDS = 50;
   const PIN_SVG_PATH = 'M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z';
+
+  function parseShortlistIds(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return [];
+    const seen = new Set();
+    const ids = [];
+    for (const token of raw.split(',')) {
+      const trimmed = token.trim();
+      if (!/^[1-9]\d*$/.test(trimmed)) continue;
+      const id = Number(trimmed);
+      if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+      if (ids.length >= MAX_SHORTLIST_IDS) break;
+    }
+    return ids;
+  }
+
+  function formatShortlistIds(ids) {
+    return ids.join(',');
+  }
+
+  function formatUrlWithRawIds(url) {
+    const ids = url.searchParams.get('ids');
+    if (!ids) return url.href;
+    return url.href.replace(/([?&]ids=)([^&#]*)/, (_, prefix) => `${prefix}${ids}`);
+  }
 
   const rawGoogleApiKey = ($('mapContainer')?.dataset?.googleMapsApiKey || '').trim();
   const googleApiKey = rawGoogleApiKey && rawGoogleApiKey !== '__GOOGLE_MAPS_API_KEY__' ? rawGoogleApiKey : '';
 
+  const initialParams = new URLSearchParams(location.search);
   const state = {
     shops: [],
     areas: [],
     categories: [],
     phase: 'loading',
-    selected: new URLSearchParams(location.search).get('shop'),
+    selected: initialParams.get('shop'),
+    shortlistIds: parseShortlistIds(initialParams.get('ids')),
     scrolled: false,
     geoStatus: {kind: 'idle'},
+  };
+  const mapShortlistShare = {
+    status: 'idle',
+    timer: null,
+    version: 0,
+    button: null,
+    statusNode: null,
+    zh: '複製候選地圖連結',
+    ja: '候補地図リンクをコピー',
   };
   const view = {
     centerLat: DEFAULT_CENTER.lat,
@@ -223,13 +261,112 @@
     if (options.some(([value]) => value === current)) visitSelect.value = current;
   }
 
+  function isShortlisted(id) {
+    const numId = Number(id);
+    return Number.isSafeInteger(numId) && state.shortlistIds.includes(numId);
+  }
+
+  function shareFallbackText() {
+    return t('無法自動複製，請直接複製網址列連結。', '自動コピーできませんでした。アドレスバーのURLをコピーしてください。');
+  }
+
+  function canonicalMapShortlistUrl() {
+    const ids = formatShortlistIds(state.shortlistIds);
+    return new URL(ids ? `/map?ids=${ids}` : '/map', location.href).href;
+  }
+
+  function renderShareState(target) {
+    if (target.button) {
+      target.button.textContent = target.status === 'copied' ? t('已複製連結', 'コピーしました') : t(target.zh, target.ja);
+      target.button.classList.toggle('is-copied', target.status === 'copied');
+    }
+    if (target.statusNode) {
+      const isError = target.status === 'error';
+      target.statusNode.textContent = isError ? shareFallbackText() : '';
+      target.statusNode.hidden = !isError;
+    }
+  }
+
+  function resetShareState(target) {
+    ++target.version;
+    if (target.timer) { clearTimeout(target.timer); target.timer = null; }
+    target.status = 'idle';
+    renderShareState(target);
+  }
+
+  async function copyShareUrl(url, target) {
+    const version = ++target.version;
+    if (target.timer) { clearTimeout(target.timer); target.timer = null; }
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
+    if (!clipboard || typeof clipboard.writeText !== 'function') {
+      target.status = 'error';
+      renderShareState(target);
+      return false;
+    }
+    try {
+      await clipboard.writeText(url);
+      if (version !== target.version) return false;
+      target.status = 'copied';
+      renderShareState(target);
+      target.timer = setTimeout(() => {
+        if (version !== target.version) return;
+        target.timer = null;
+        target.status = 'idle';
+        renderShareState(target);
+      }, 2200);
+      return true;
+    } catch {
+      if (version !== target.version) return false;
+      target.status = 'error';
+      renderShareState(target);
+      return false;
+    }
+  }
+
+  function renderMapShortlistBar() {
+    const bar = $('mapShortlistBar');
+    if (!bar) return;
+    const count = state.shortlistIds.length;
+    bar.hidden = count === 0;
+    bar.setAttribute('aria-label', t('候選清單', '候補リスト'));
+    $('mapShortlistCount').textContent = count ? t(`候選清單 ${count} 間`, `候補リスト ${count} 軒`) : '';
+    const backLink = $('backToShortlistList');
+    backLink.textContent = t('回清單檢視', '一覧で見る');
+    backLink.href = count ? `/?ids=${formatShortlistIds(state.shortlistIds)}` : '/';
+    $('clearMapShortlist').textContent = t('顯示全部店家', 'すべてのお店を表示');
+    renderShareState(mapShortlistShare);
+  }
+
+  function makeShortlistButton(shop, testId) {
+    const selected = isShortlisted(shop.id);
+    const btn = el(
+      'button',
+      selected ? 'shortlist-toggle is-shortlisted' : 'shortlist-toggle',
+      selected ? t('已入候選', '候補選択中') : t('加入候選', '候補に追加')
+    );
+    btn.type = 'button';
+    btn.dataset.testid = testId;
+    btn.dataset.shopId = String(shop.id);
+    btn.setAttribute('aria-pressed', String(selected));
+    btn.setAttribute('aria-label', selected
+      ? t(`已入候選 · ${shop.name}`, `候補選択中 · ${shop.name}`)
+      : t(`加入候選 · ${shop.name}`, `候補に追加 · ${shop.name}`));
+    btn.addEventListener('click', event => {
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      toggleShortlist(shop.id);
+    });
+    return btn;
+  }
+
   function computeFiltered() {
     const query = $('mapKeyword').value.trim().toLocaleLowerCase();
     const area = $('mapArea').value;
     const category = $('mapCategory').value;
     const visit = $('mapVisitStatus').value;
+    const shortlistSet = state.shortlistIds.length ? new Set(state.shortlistIds) : null;
 
     const entries = state.shops.filter(shop => {
+      if (shortlistSet && !shortlistSet.has(Number(shop.id))) return false;
       if (area && (shop.area || '') !== area) return false;
       if (category && (shop.category || '') !== category) return false;
       if (visit && visitStatusOf(shop) !== visit) return false;
@@ -859,6 +996,7 @@
       actions.append(N.link('食べログ', N.safeUrl(shop.tabelog_url), true));
     }
     actions.append(N.link(t('筆記／詳情', 'ノート／詳細'), `/?shop=${shop.id}`));
+    actions.append(makeShortlistButton(shop, 'map-selected-shortlist-toggle'));
     panel.append(actions);
   }
 
@@ -873,11 +1011,18 @@
       const clear = el('button', '', t('清除篩選', '絞り込みをクリア'));
       clear.type = 'button';
       clear.addEventListener('click', () => {
+        const hadFilters = Boolean(
+          $('mapKeyword').value || $('mapArea').value || $('mapCategory').value || $('mapVisitStatus').value
+        );
         $('mapKeyword').value = '';
         $('mapArea').value = '';
         $('mapCategory').value = '';
         $('mapVisitStatus').value = '';
-        render();
+        if (!hadFilters && state.shortlistIds.length) {
+          clearMapShortlist();
+        } else {
+          render();
+        }
         $('mapKeyword').focus();
       });
       $('mapState').append(clear);
@@ -911,22 +1056,77 @@
         currentEntry = entryEl;
       }
 
+      const actions = el('div', 'map-entry-actions');
       const button = el('button', 'map-select', t('選取', '選択'));
       button.type = 'button';
       button.setAttribute('aria-label', t(`選取 ${shop.name}`, `${shop.name} を選択`));
       button.setAttribute('aria-pressed', String(isSelected));
       button.addEventListener('click', () => choose(shop.id, {pan: true, focusCard: true, scrollList: false}));
 
-      entryEl.append(row, button);
+      actions.append(button, makeShortlistButton(shop, 'map-row-shortlist-toggle'));
+      entryEl.append(row, actions);
       listEl.append(entryEl);
     });
     return currentEntry;
   }
 
-  function updateUrlShop(id) {
+  function syncMapUrl() {
     const url = new URL(location.href);
-    url.searchParams.set('shop', String(id));
-    history.replaceState(null, '', url);
+    if (state.selected) url.searchParams.set('shop', String(state.selected));
+    else url.searchParams.delete('shop');
+    if (state.shortlistIds.length) url.searchParams.set('ids', formatShortlistIds(state.shortlistIds));
+    else url.searchParams.delete('ids');
+    history.replaceState(null, '', formatUrlWithRawIds(url));
+  }
+
+  function updateUrlShop(id) {
+    state.selected = String(id);
+    syncMapUrl();
+  }
+
+  function refitMapToEntries(entries) {
+    if (googleMode && gmap) {
+      fitGoogleBounds(entries);
+      return;
+    }
+    fitPins(entries);
+    renderMapViewport(entries);
+  }
+
+  function toggleShortlist(id) {
+    const numId = Number(id);
+    if (!Number.isSafeInteger(numId) || numId <= 0) return;
+    if (state.shortlistIds.includes(numId)) {
+      state.shortlistIds = state.shortlistIds.filter(item => item !== numId);
+    } else if (state.shortlistIds.length < MAX_SHORTLIST_IDS) {
+      state.shortlistIds = [...state.shortlistIds, numId];
+    } else {
+      return;
+    }
+    resetShareState(mapShortlistShare);
+    syncMapUrl();
+    render();
+    if (state.phase === 'ready') refitMapToEntries(lastFiltered);
+  }
+
+  function clearMapShortlist() {
+    state.shortlistIds = [];
+    resetShareState(mapShortlistShare);
+    syncMapUrl();
+    render();
+    if (state.phase === 'ready') refitMapToEntries(lastFiltered);
+  }
+
+  function handlePopstate() {
+    const params = new URLSearchParams(location.search);
+    state.selected = params.get('shop');
+    const nextIds = parseShortlistIds(params.get('ids'));
+    const idsChanged = formatShortlistIds(nextIds) !== formatShortlistIds(state.shortlistIds);
+    state.shortlistIds = nextIds;
+    if (idsChanged) resetShareState(mapShortlistShare);
+    state.scrolled = false;
+    render();
+    if (idsChanged && state.phase === 'ready') refitMapToEntries(lastFiltered);
   }
 
   function choose(id, {pan = true, focusCard = true, scrollList = false, openInfo = true} = {}) {
@@ -969,6 +1169,7 @@
     renderControlLabels();
     renderAttribution();
     renderFilters();
+    renderMapShortlistBar();
 
     if (state.phase === 'loading') {
       $('mapList').replaceChildren();
@@ -1164,7 +1365,18 @@
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('resize', N.debounce(() => renderMapViewport(), 120));
+      window.addEventListener('popstate', handlePopstate);
     }
+    mapShortlistShare.button = $('copyMapShortlistLink');
+    mapShortlistShare.statusNode = $('mapShortlistShareStatus');
+    if (mapShortlistShare.button) {
+      mapShortlistShare.button.addEventListener('click', () => {
+        if (!state.shortlistIds.length) return;
+        copyShareUrl(canonicalMapShortlistUrl(), mapShortlistShare);
+      });
+    }
+    const clearBtn = $('clearMapShortlist');
+    if (clearBtn) clearBtn.addEventListener('click', clearMapShortlist);
   }
 
   function uniqueValues(items, key) {
