@@ -626,7 +626,10 @@ class ExtractRestaurantIntegrationTests(unittest.TestCase):
 
         self.assertEqual(requested_urls, [short_url, TABELOG_URL])
         mock_post.assert_called_once()
-        self.assertEqual(mock_post.call_args.kwargs["headers"]["X-Goog-FieldMask"], "places.location")
+        self.assertEqual(
+            mock_post.call_args.kwargs["headers"]["X-Goog-FieldMask"],
+            extractor.GOOGLE_PLACES_FULL_FIELD_MASK,
+        )
         self.assertEqual(mock_post.call_args.kwargs["json"]["textQuery"], "Menya Test Shinjuku Tokyo")
         self.assertEqual((result.latitude, result.longitude), (35.689487, 139.691706))
 
