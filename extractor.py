@@ -241,6 +241,7 @@ class ExtractionResult:
     longitude: float | None = None
     tabelog_status: str = "open"
     post_kind: str = "single_restaurant"
+    visit_status: str = "wishlist"
 
 
 @dataclass(frozen=True)
@@ -286,12 +287,16 @@ class TabelogStatusResult:
 
 @dataclass(frozen=True)
 class GooglePlaceDetails:
-    """Google Places API (New) 查詢到的座標、地圖連結與營業時間。"""
+    """Google Places API (New) 查詢到的座標、地圖連結、營業狀態、營業時間與價格帶。"""
 
     latitude: float | None = None
     longitude: float | None = None
     google_maps_url: str | None = None
     business_hours_text: str | None = None
+    business_status: str | None = None
+    price_text: str | None = None
+    price_min: int | None = None
+    price_max: int | None = None
 
 
 def find_tabelog_url(text: str) -> str | None:
@@ -1167,6 +1172,33 @@ def _fetch_short_google_maps_final_url(url: str, *, timeout: int = 8) -> str | N
     return str(final_url)
 
 
+GOOGLE_PLACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
+GOOGLE_MAPS_HOST_RE = re.compile(r"^(?:(?:www|maps)\.)?google(?:\.[a-z]{2,3}){1,2}$", re.I)
+
+
+def extract_google_place_id(url: str | None) -> str | None:
+    """Extract and validate query_place_id or place_id from a Google Maps URL."""
+
+    if not url or not isinstance(url, str):
+        return None
+    raw_url = url.strip()
+    if not raw_url:
+        return None
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not GOOGLE_MAPS_HOST_RE.fullmatch(host):
+        return None
+    query = parse_qs(parsed.query)
+    for key in ("query_place_id", "place_id"):
+        for raw in query.get(key, ()):
+            candidate = raw.strip()
+            if GOOGLE_PLACE_ID_RE.fullmatch(candidate):
+                return candidate
+    return None
+
+
 def extract_google_maps_query(url: str | None) -> str | None:
     """Extract a non-coordinate q=/query= search string from a Google Maps URL."""
 
@@ -1277,47 +1309,152 @@ def geocode_place_coordinates(
     return None
 
 
+GOOGLE_PLACES_FULL_FIELD_MASK = (
+    "places.location,places.googleMapsUri,places.businessStatus,"
+    "places.regularOpeningHours.weekdayDescriptions,places.priceRange"
+)
 GOOGLE_PLACES_DETAILS_FIELD_MASK = (
     "places.location,places.googleMapsUri,places.regularOpeningHours.weekdayDescriptions"
 )
 GOOGLE_PLACES_BASIC_FIELD_MASK = "places.location,places.googleMapsUri"
+GOOGLE_PLACE_ID_FULL_FIELD_MASK = (
+    "location,googleMapsUri,businessStatus,"
+    "regularOpeningHours.weekdayDescriptions,priceRange"
+)
+GOOGLE_PLACE_ID_DETAILS_FIELD_MASK = (
+    "location,googleMapsUri,regularOpeningHours.weekdayDescriptions"
+)
+GOOGLE_PLACE_ID_BASIC_FIELD_MASK = "location,googleMapsUri"
+GOOGLE_BUSINESS_STATUS_MAP = {
+    "OPERATIONAL": "open",
+    "CLOSED_PERMANENTLY": "closed",
+    "CLOSED_TEMPORARILY": "paused",
+}
+
+
+def _parse_google_jpy_units(money: object) -> int | None:
+    if not isinstance(money, dict):
+        return None
+    if str(money.get("currencyCode") or "").strip().upper() != "JPY":
+        return None
+    units = money.get("units")
+    if isinstance(units, bool) or units is None:
+        return None
+    if isinstance(units, int):
+        return units if units >= 0 else None
+    if isinstance(units, str):
+        cleaned = units.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
+def _parse_google_price_range(price_range: object) -> tuple[str | None, int | None, int | None]:
+    if not isinstance(price_range, dict):
+        return None, None, None
+    start = _parse_google_jpy_units(price_range.get("startPrice"))
+    end = _parse_google_jpy_units(price_range.get("endPrice"))
+    if start is not None and end is not None:
+        if end < start:
+            return None, None, None
+        return f"￥{start:,}～￥{end:,}", start, end
+    if end is not None:
+        return f"～￥{end:,}", 0, end
+    if start is not None:
+        return f"￥{start:,}～", start, None
+    return None, None, None
+
+
+def _parse_google_place_object(place: object) -> GooglePlaceDetails | None:
+    if not isinstance(place, dict):
+        return None
+    loc = place.get("location")
+    coords = (
+        _validate_coordinates(loc.get("latitude"), loc.get("longitude"))
+        if isinstance(loc, dict)
+        else None
+    )
+    raw_uri = place.get("googleMapsUri")
+    maps_url = sanitize_url(raw_uri) if isinstance(raw_uri, str) else None
+    hours_obj = place.get("regularOpeningHours")
+    weekday_descriptions = (
+        hours_obj.get("weekdayDescriptions") if isinstance(hours_obj, dict) else None
+    )
+    hours_text: str | None = None
+    if isinstance(weekday_descriptions, list):
+        lines = [
+            str(item).strip()
+            for item in weekday_descriptions
+            if isinstance(item, str) and item.strip()
+        ]
+        if lines:
+            normalized = normalize_business_hours_text("\n".join(lines))
+            hours_text = normalized or None
+    raw_status = place.get("businessStatus")
+    business_status = (
+        GOOGLE_BUSINESS_STATUS_MAP.get(raw_status.strip().upper())
+        if isinstance(raw_status, str)
+        else None
+    )
+    price_text, price_min, price_max = _parse_google_price_range(place.get("priceRange"))
+    if coords is not None or maps_url or hours_text or business_status or price_text:
+        return GooglePlaceDetails(
+            latitude=coords[0] if coords is not None else None,
+            longitude=coords[1] if coords is not None else None,
+            google_maps_url=maps_url,
+            business_hours_text=hours_text,
+            business_status=business_status,
+            price_text=price_text,
+            price_min=price_min,
+            price_max=price_max,
+        )
+    return None
 
 
 def _parse_google_place_details_payload(payload: object) -> GooglePlaceDetails | None:
     if not isinstance(payload, dict):
         return None
     for place in payload.get("places") or ():
-        if not isinstance(place, dict):
-            continue
-        loc = place.get("location")
-        coords = (
-            _validate_coordinates(loc.get("latitude"), loc.get("longitude"))
-            if isinstance(loc, dict)
-            else None
-        )
-        raw_uri = place.get("googleMapsUri")
-        maps_url = sanitize_url(raw_uri) if isinstance(raw_uri, str) else None
-        hours_obj = place.get("regularOpeningHours")
-        weekday_descriptions = (
-            hours_obj.get("weekdayDescriptions") if isinstance(hours_obj, dict) else None
-        )
-        hours_text: str | None = None
-        if isinstance(weekday_descriptions, list):
-            lines = [
-                str(item).strip()
-                for item in weekday_descriptions
-                if isinstance(item, str) and item.strip()
-            ]
-            if lines:
-                normalized = normalize_business_hours_text("\n".join(lines))
-                hours_text = normalized or None
-        if coords is not None or maps_url or hours_text:
-            return GooglePlaceDetails(
-                latitude=coords[0] if coords is not None else None,
-                longitude=coords[1] if coords is not None else None,
-                google_maps_url=maps_url,
-                business_hours_text=hours_text,
+        details = _parse_google_place_object(place)
+        if details is not None:
+            return details
+    return None
+
+
+def fetch_google_place_details_by_id(
+    place_id: str | None,
+    *,
+    api_key: str | None = None,
+    timeout: int = 8,
+) -> GooglePlaceDetails | None:
+    """Query Google Places Place Details (New) by place_id with progressive field-mask fallback."""
+
+    resolved_key = (os.getenv("GOOGLE_MAPS_SERVER_API_KEY", "") if api_key is None else api_key).strip()
+    clean_place_id = str(place_id or "").strip()
+    if not resolved_key or not GOOGLE_PLACE_ID_RE.fullmatch(clean_place_id):
+        return None
+
+    for field_mask in (
+        GOOGLE_PLACE_ID_FULL_FIELD_MASK,
+        GOOGLE_PLACE_ID_DETAILS_FIELD_MASK,
+        GOOGLE_PLACE_ID_BASIC_FIELD_MASK,
+    ):
+        try:
+            resp = requests.get(
+                f"https://places.googleapis.com/v1/places/{clean_place_id}",
+                params={"languageCode": "ja", "regionCode": "JP"},
+                headers={
+                    "X-Goog-Api-Key": resolved_key,
+                    "X-Goog-FieldMask": field_mask,
+                },
+                timeout=timeout,
             )
+            status_code = getattr(resp, "status_code", 200)
+            if isinstance(status_code, int) and status_code >= 400:
+                continue
+            return _parse_google_place_object(resp.json())
+        except (requests.RequestException, ValueError, TypeError):
+            break
     return None
 
 
@@ -1327,7 +1464,7 @@ def fetch_google_place_details(
     api_key: str | None = None,
     timeout: int = 8,
 ) -> GooglePlaceDetails | None:
-    """Query Google Places Text Search (New) for coordinates, Maps URI, and opening hours."""
+    """Query Google Places Text Search (New) for coordinates, Maps URI, status, opening hours, and price."""
 
     resolved_key = (os.getenv("GOOGLE_MAPS_SERVER_API_KEY", "") if api_key is None else api_key).strip()
     cleaned_query = re.sub(r"\s+", " ", str(query or "")).strip()
@@ -1335,7 +1472,11 @@ def fetch_google_place_details(
         return None
 
     details: GooglePlaceDetails | None = None
-    for field_mask in (GOOGLE_PLACES_DETAILS_FIELD_MASK, GOOGLE_PLACES_BASIC_FIELD_MASK):
+    for field_mask in (
+        GOOGLE_PLACES_FULL_FIELD_MASK,
+        GOOGLE_PLACES_DETAILS_FIELD_MASK,
+        GOOGLE_PLACES_BASIC_FIELD_MASK,
+    ):
         try:
             resp = requests.post(
                 "https://places.googleapis.com/v1/places:searchText",
@@ -1371,6 +1512,10 @@ def fetch_google_place_details(
                 longitude=fallback_coords[1],
                 google_maps_url=details.google_maps_url if details else None,
                 business_hours_text=details.business_hours_text if details else None,
+                business_status=details.business_status if details else None,
+                price_text=details.price_text if details else None,
+                price_min=details.price_min if details else None,
+                price_max=details.price_max if details else None,
             )
 
     return details
@@ -1378,6 +1523,7 @@ def fetch_google_place_details(
 
 _ORIG_GEOCODE_PLACE_COORDINATES = geocode_place_coordinates
 _ORIG_FETCH_GOOGLE_PLACE_DETAILS = fetch_google_place_details
+_ORIG_FETCH_GOOGLE_PLACE_DETAILS_BY_ID = fetch_google_place_details_by_id
 
 
 def resolve_google_maps_url(url: str | None, timeout: int = 8) -> str | None:
@@ -1644,6 +1790,41 @@ def _is_bogus_restaurant_name(value: str | None) -> bool:
     return False
 
 
+VISIT_UNVISITED_RE = re.compile(
+    r"還沒(?:去)?吃|還沒(?:去過|造訪)|尚未(?:造訪|吃過|去過)|想去但還沒"
+)
+VISIT_DIRECT_EVIDENCE_RE = re.compile(
+    r"造訪日期|訪問日|到訪日期|用餐日期|二訪|三訪|再訪|回訪|剛吃完|吃過了|實吃|去吃了"
+)
+VISIT_ORDERED_PRICE_RE = re.compile(
+    r"點了.{0,80}?(?:[¥￥]\s*\d[\d,]*|\d[\d,]*\s*(?:円|日圓|日幣|元))"
+    r"|(?:[¥￥]\s*\d[\d,]*|\d[\d,]*\s*(?:円|日圓|日幣|元)).{0,80}?點了",
+    re.S,
+)
+VISIT_ORDERED_DISH_RE = re.compile(
+    r"點了[^\n。！？!?]{1,30}?(?:拉麵|沾麵|拉面|沾面|中華そば|ラーメン|つけ麺|燒肉|壽司|烏龍麵|蕎麥麵|定食|丼|咖哩|漢堡排|披薩|義大利麵|甜點|刨冰|蛋糕|咖啡|套餐|碗|份)"
+)
+
+
+def infer_visit_status_from_text(text: str | None) -> str:
+    """Infer 'visited' vs 'wishlist' from message text."""
+
+    if not text or not isinstance(text, str):
+        return "wishlist"
+    cleaned = text.strip()
+    if not cleaned:
+        return "wishlist"
+    if VISIT_UNVISITED_RE.search(cleaned):
+        return "wishlist"
+    if (
+        VISIT_DIRECT_EVIDENCE_RE.search(cleaned)
+        or VISIT_ORDERED_PRICE_RE.search(cleaned)
+        or VISIT_ORDERED_DISH_RE.search(cleaned)
+    ):
+        return "visited"
+    return "wishlist"
+
+
 def extract_restaurant(
     *,
     client: OpenAI,
@@ -1859,25 +2040,46 @@ def extract_restaurant(
     if coords is None and not short_gmaps_fetched and google_maps_url and _is_short_google_maps_url(google_maps_url):
         resolved_google_maps_url = resolve_google_maps_url(google_maps_url) or google_maps_url
         coords = extract_coordinates_from_google_maps_url(resolved_google_maps_url)
+    place_id = extract_google_place_id(resolved_google_maps_url)
     place_query = extract_google_maps_query(resolved_google_maps_url) or (
         f"{name} {address}".strip()
         if name and address
         else (f"{name} {area or ''}".strip() if name else None)
     )
     use_custom_place_details = fetch_google_place_details is not _ORIG_FETCH_GOOGLE_PLACE_DETAILS
+    use_custom_place_details_by_id = (
+        fetch_google_place_details_by_id is not _ORIG_FETCH_GOOGLE_PLACE_DETAILS_BY_ID
+    )
     use_custom_geocode = geocode_place_coordinates is not _ORIG_GEOCODE_PLACE_COORDINATES
-    if place_query:
+    missing_price = (
+        not price_info.price_updated_at
+        and not price_info.lunch_budget_text
+        and not price_info.dinner_budget_text
+    )
+    needs_place_enrichment = (
+        coords is None or not hours_info.business_hours_text or missing_price
+    )
+    place_details: GooglePlaceDetails | None = None
+    if place_id or place_query:
         should_fetch_place_details = (
             use_custom_place_details
-            and (coords is None or not google_maps_url or not hours_info.business_hours_text)
+            and (coords is None or not google_maps_url or not hours_info.business_hours_text or missing_price)
+        ) or (
+            use_custom_place_details_by_id
+            and bool(place_id)
+            and needs_place_enrichment
         ) or (
             not use_custom_place_details
             and not use_custom_geocode
-            and not google_maps_url
-            and (coords is None or not hours_info.business_hours_text)
+            and needs_place_enrichment
         )
         if should_fetch_place_details:
-            place_details = fetch_google_place_details(place_query)
+            if not use_custom_place_details and place_id:
+                place_details = fetch_google_place_details_by_id(place_id)
+                if place_details is None and place_query:
+                    place_details = fetch_google_place_details(place_query)
+            elif place_query:
+                place_details = fetch_google_place_details(place_query)
             if place_details is not None:
                 if coords is None and place_details.latitude is not None and place_details.longitude is not None:
                     coords = (place_details.latitude, place_details.longitude)
@@ -1888,9 +2090,16 @@ def extract_restaurant(
                         business_hours_text=place_details.business_hours_text,
                         business_hours_updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     )
-            if coords is None and use_custom_place_details:
+                if missing_price and place_details.price_text:
+                    price_info = PriceInfo(
+                        dinner_budget_text=place_details.price_text,
+                        dinner_budget_min=place_details.price_min,
+                        dinner_budget_max=place_details.price_max,
+                        price_updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    )
+            if coords is None and use_custom_place_details and place_query:
                 coords = geocode_place_coordinates(place_query)
-        elif coords is None:
+        elif coords is None and place_query:
             coords = geocode_place_coordinates(place_query)
     latitude, longitude = coords if coords is not None else (None, None)
 
@@ -1901,8 +2110,20 @@ def extract_restaurant(
         tabelog_status = parsed_status if parsed_status in {"closed", "relocated", "paused"} else "open"
     elif tabelog_url and inferred_title_status in {"closed", "relocated", "paused"}:
         tabelog_status = inferred_title_status
+    elif (
+        inferred_title_status is None
+        and place_details is not None
+        and place_details.business_status in {"closed", "paused"}
+    ):
+        tabelog_status = place_details.business_status
     else:
         tabelog_status = "open"
+
+    visit_status = (
+        infer_visit_status_from_text(combined)
+        if post_kind == "single_restaurant"
+        else "wishlist"
+    )
 
     return ExtractionResult(
         name=name,
@@ -1927,6 +2148,7 @@ def extract_restaurant(
         longitude=longitude,
         tabelog_status=tabelog_status,
         post_kind=post_kind,
+        visit_status=visit_status,
     )
 
 

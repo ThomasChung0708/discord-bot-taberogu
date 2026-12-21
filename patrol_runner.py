@@ -19,13 +19,20 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from db import Restaurant, RestaurantDB, _UNSET as DB_UNSET
 from extractor import (
+    GooglePlaceDetails,
+    TabelogStatusResult,
     check_tabelog_status,
+    download_external_restaurant_image,
     extract_coordinates_from_google_maps_url,
     extract_google_maps_query,
+    extract_google_place_id,
+    fetch_google_place_details,
+    fetch_google_place_details_by_id,
     fetch_tabelog_coordinates,
     geocode_place_coordinates,
+    is_cacheable_external_image_url,
 )
-from hours_parser import serialize_business_hours
+from hours_parser import deserialize_business_hours, serialize_business_hours
 from url_utils import sanitize_url, validate_url
 
 try:
@@ -38,6 +45,8 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_PATROL_LIMIT = 8
 MIN_PATROL_LIMIT = 1
 MAX_PATROL_LIMIT = 15
+DEFAULT_BACKFILL_LIMIT = 100
+MAX_BACKFILL_LIMIT = 500
 DEFAULT_PATROL_DELAY_SECONDS = 1.5
 MAX_ALERT_CHARS = 1899
 FLAGGED_STATUSES = frozenset({"closed", "relocated", "paused"})
@@ -54,8 +63,8 @@ RAW_MENTION_RE = re.compile(r"<@[^>]+>")
 MASS_MENTION_RE = re.compile(r"@+(everyone|here)", re.IGNORECASE)
 
 
-def clamp_patrol_limit(value: int) -> int:
-    return min(max(int(value), MIN_PATROL_LIMIT), MAX_PATROL_LIMIT)
+def clamp_patrol_limit(value: int, *, max_limit: int = MAX_PATROL_LIMIT) -> int:
+    return min(max(int(value), MIN_PATROL_LIMIT), int(max_limit))
 
 
 def _env_int(env: Mapping[str, str], key: str, default: int) -> int:
@@ -175,6 +184,9 @@ def format_patrol_alert_message(
         title = f"{badge}{name}（{area}）" if area else f"{badge}{name}"
 
         parts = [f"- {title}"]
+        badge_text = _sanitize_alert_text(entry.get("badge_text"))
+        if badge_text.startswith("Google Maps:"):
+            parts.append(badge_text)
         relocated_url = sanitize_url(entry.get("relocated_url")) if status == "relocated" else None
         if relocated_url:
             parts.append(f"新店頁: {relocated_url}")
@@ -357,6 +369,74 @@ def send_patrol_notification(
     return False, None
 
 
+def _has_parsed_hours(shop: Restaurant) -> bool:
+    if not shop.business_hours_json or not shop.business_hours_json.strip():
+        return False
+    schedule = deserialize_business_hours(shop.business_hours_json)
+    return bool(schedule.get("has_hours"))
+
+
+def _needs_price_backfill(shop: Restaurant) -> bool:
+    has_lunch = bool(
+        (shop.lunch_budget_text and shop.lunch_budget_text.strip())
+        or shop.lunch_budget_min is not None
+        or shop.lunch_budget_max is not None
+    )
+    has_dinner = bool(
+        (shop.dinner_budget_text and shop.dinner_budget_text.strip())
+        or shop.dinner_budget_min is not None
+        or shop.dinner_budget_max is not None
+    )
+    return not has_lunch and not has_dinner
+
+
+def _needs_image_cache(shop: Restaurant) -> bool:
+    raw = str(shop.image_url or "").strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        return False
+    return is_cacheable_external_image_url(raw)
+
+
+def _shop_needs_backfill(shop: Restaurant) -> bool:
+    return (
+        not _has_parsed_hours(shop)
+        or _needs_price_backfill(shop)
+        or shop.latitude is None
+        or shop.longitude is None
+        or _needs_image_cache(shop)
+    )
+
+
+def _lookup_google_place_details(
+    shop: Restaurant,
+    *,
+    google_maps_server_api_key: str,
+) -> GooglePlaceDetails | None:
+    api_key = google_maps_server_api_key.strip()
+    if not api_key:
+        return None
+    place_id = extract_google_place_id(shop.google_maps_url)
+    if place_id:
+        try:
+            details = fetch_google_place_details_by_id(place_id, api_key=api_key)
+        except Exception:
+            details = None
+        if details is not None:
+            return details
+    query = extract_google_maps_query(shop.google_maps_url) or (
+        f"{shop.name} {shop.area or ''}".strip() if shop.name else None
+    )
+    if not query:
+        return None
+    try:
+        return fetch_google_place_details(query, api_key=api_key)
+    except Exception:
+        return None
+
+
 def _resolve_missing_coordinates(
     shop: Restaurant,
     *,
@@ -395,15 +475,20 @@ def _resolve_missing_coordinates(
 def run_tabelog_patrol(
     db: RestaurantDB,
     *,
-    limit: int = DEFAULT_PATROL_LIMIT,
+    limit: int | None = None,
     delay_seconds: float = DEFAULT_PATROL_DELAY_SECONDS,
     dry_run: bool = False,
     no_notify: bool = False,
+    backfill: bool = False,
     sleep_fn: Callable[[float], None] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     source_env = os.environ if env is None else env
-    safe_limit = clamp_patrol_limit(limit)
+    raw_limit = (DEFAULT_BACKFILL_LIMIT if backfill else DEFAULT_PATROL_LIMIT) if limit is None else limit
+    safe_limit = clamp_patrol_limit(
+        raw_limit,
+        max_limit=MAX_BACKFILL_LIMIT if backfill else MAX_PATROL_LIMIT,
+    )
     safe_delay = float(delay_seconds)
     if not math.isfinite(safe_delay) or safe_delay < 0.0:
         raise ValueError("delay_seconds must be a non-negative finite number")
@@ -412,13 +497,18 @@ def run_tabelog_patrol(
     public_map_url = str(source_env.get("PUBLIC_MAP_URL", "") or "").strip()
     public_web_url = str(source_env.get("PUBLIC_WEB_URL", "") or "").strip()
 
-    shops = db.restaurants_for_tabelog_patrol(limit=safe_limit)
+    if backfill:
+        shops = [shop for shop in db.all() if _shop_needs_backfill(shop)][:safe_limit]
+    else:
+        shops = db.restaurants_for_tabelog_patrol(limit=safe_limit)
     closed_list: list[dict[str, Any]] = []
     relocated_list: list[dict[str, Any]] = []
     paused_list: list[dict[str, Any]] = []
     newly_flagged: list[dict[str, Any]] = []
     coords_updated: list[dict[str, Any]] = []
     hours_updated: list[dict[str, Any]] = []
+    prices_updated: list[dict[str, Any]] = []
+    images_cached: list[dict[str, Any]] = []
     changed = 0
     unknown_count = 0
 
@@ -426,22 +516,75 @@ def run_tabelog_patrol(
         if index > 0 and safe_delay > 0.0:
             (sleep_fn or time.sleep)(safe_delay)
 
-        result = check_tabelog_status(shop.tabelog_url)
+        has_tabelog_url = bool(shop.tabelog_url and shop.tabelog_url.strip())
+        result = (
+            check_tabelog_status(shop.tabelog_url)
+            if has_tabelog_url
+            else TabelogStatusResult(status="unknown")
+        )
         previous_status = getattr(shop, "tabelog_status", None) or "open"
-        next_status = previous_status if result.status == "unknown" else result.status
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        should_query_places = bool(google_maps_server_api_key) and (
+            not has_tabelog_url
+            or result.status == "unknown"
+            or (
+                backfill
+                and (
+                    not _has_parsed_hours(shop)
+                    or _needs_price_backfill(shop)
+                    or shop.latitude is None
+                    or shop.longitude is None
+                )
+            )
+        )
+        place_details = (
+            _lookup_google_place_details(
+                shop,
+                google_maps_server_api_key=google_maps_server_api_key,
+            )
+            if should_query_places
+            else None
+        )
+
+        effective_status = result.status
+        effective_badge_text = result.badge_text
+        if (
+            (not has_tabelog_url or result.status == "unknown")
+            and place_details is not None
+            and place_details.business_status in {"open", "closed", "paused"}
+        ):
+            if place_details.business_status == "open" and previous_status == "relocated":
+                effective_status = "relocated"
+            else:
+                effective_status = place_details.business_status
+                if effective_status == "closed":
+                    effective_badge_text = "Google Maps: 永久歇業"
+                elif effective_status == "paused":
+                    effective_badge_text = "Google Maps: 暫停營業"
+
+        next_status = previous_status if effective_status == "unknown" else effective_status
         status_changed = next_status != previous_status
         if status_changed:
             changed += 1
-        if result.status == "unknown":
+        if effective_status == "unknown":
             unknown_count += 1
 
         lat_arg: float | None | object = DB_UNSET
         lng_arg: float | None | object = DB_UNSET
         if shop.latitude is None or shop.longitude is None:
-            coords = _resolve_missing_coordinates(
-                shop,
-                google_maps_server_api_key=google_maps_server_api_key,
-            )
+            coords: tuple[float, float] | None = None
+            if (
+                place_details is not None
+                and place_details.latitude is not None
+                and place_details.longitude is not None
+            ):
+                coords = (place_details.latitude, place_details.longitude)
+            else:
+                coords = _resolve_missing_coordinates(
+                    shop,
+                    google_maps_server_api_key=google_maps_server_api_key,
+                )
             if coords is not None:
                 lat_arg, lng_arg = coords
                 coords_updated.append(
@@ -453,14 +596,94 @@ def run_tabelog_patrol(
                     }
                 )
 
+        next_google_maps_url = shop.google_maps_url
+        if (
+            (not next_google_maps_url or not next_google_maps_url.strip())
+            and place_details is not None
+            and place_details.google_maps_url
+        ):
+            next_google_maps_url = place_details.google_maps_url
+
+        next_hours_text = shop.business_hours_text
+        next_hours_updated_at = shop.business_hours_updated_at
         hours_json_arg: str | None | object = (
             shop.business_hours_json if shop.business_hours_json else DB_UNSET
         )
-        if not shop.business_hours_json and shop.business_hours_text:
-            serialized = serialize_business_hours(shop.business_hours_text)
-            if serialized:
-                hours_json_arg = serialized
+        if not _has_parsed_hours(shop):
+            candidate_hours_text: str | None = None
+            if shop.business_hours_text and shop.business_hours_text.strip():
+                serialized = serialize_business_hours(shop.business_hours_text)
+                if serialized and deserialize_business_hours(serialized).get("has_hours"):
+                    hours_json_arg = serialized
+                    hours_updated.append({"id": shop.id, "name": shop.name})
+                elif serialized and not shop.business_hours_json:
+                    hours_json_arg = serialized
+                    hours_updated.append({"id": shop.id, "name": shop.name})
+                elif place_details is not None and place_details.business_hours_text:
+                    candidate_hours_text = place_details.business_hours_text
+            elif place_details is not None and place_details.business_hours_text:
+                candidate_hours_text = place_details.business_hours_text
+
+            if candidate_hours_text:
+                serialized = serialize_business_hours(candidate_hours_text)
+                next_hours_text = candidate_hours_text
+                next_hours_updated_at = now_iso
+                hours_json_arg = serialized if serialized else DB_UNSET
                 hours_updated.append({"id": shop.id, "name": shop.name})
+
+        next_lunch_budget_text = shop.lunch_budget_text
+        next_lunch_budget_min = shop.lunch_budget_min
+        next_lunch_budget_max = shop.lunch_budget_max
+        next_dinner_budget_text = shop.dinner_budget_text
+        next_dinner_budget_min = shop.dinner_budget_min
+        next_dinner_budget_max = shop.dinner_budget_max
+        next_price_updated_at = shop.price_updated_at
+        if (
+            _needs_price_backfill(shop)
+            and place_details is not None
+            and place_details.price_text
+        ):
+            next_dinner_budget_text = place_details.price_text
+            next_dinner_budget_min = place_details.price_min
+            next_dinner_budget_max = place_details.price_max
+            next_price_updated_at = now_iso
+            prices_updated.append(
+                {
+                    "id": shop.id,
+                    "name": shop.name,
+                    "dinner_budget_text": place_details.price_text,
+                    "dinner_budget_min": place_details.price_min,
+                    "dinner_budget_max": place_details.price_max,
+                }
+            )
+
+        next_image_url = shop.image_url
+        if _needs_image_cache(shop):
+            if dry_run:
+                images_cached.append(
+                    {
+                        "id": shop.id,
+                        "name": shop.name,
+                        "source_url": shop.image_url,
+                        "image_url": None,
+                        "dry_run": True,
+                    }
+                )
+            else:
+                try:
+                    cached_image_url = download_external_restaurant_image(shop.image_url or "")
+                except Exception:
+                    cached_image_url = None
+                if cached_image_url:
+                    next_image_url = cached_image_url
+                    images_cached.append(
+                        {
+                            "id": shop.id,
+                            "name": shop.name,
+                            "source_url": shop.image_url,
+                            "image_url": cached_image_url,
+                        }
+                    )
 
         if not dry_run:
             checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -470,13 +693,20 @@ def run_tabelog_patrol(
                 category=shop.category,
                 area=shop.area,
                 tabelog_url=shop.tabelog_url,
-                google_maps_url=shop.google_maps_url,
+                google_maps_url=next_google_maps_url,
                 comments=None,
                 keywords=shop.tags or shop.keywords,
                 recommended_by=shop.recommended_by,
-                image_url=shop.image_url,
-                business_hours_text=shop.business_hours_text,
-                business_hours_updated_at=shop.business_hours_updated_at,
+                image_url=next_image_url,
+                lunch_budget_text=next_lunch_budget_text,
+                lunch_budget_min=next_lunch_budget_min,
+                lunch_budget_max=next_lunch_budget_max,
+                dinner_budget_text=next_dinner_budget_text,
+                dinner_budget_min=next_dinner_budget_min,
+                dinner_budget_max=next_dinner_budget_max,
+                price_updated_at=next_price_updated_at,
+                business_hours_text=next_hours_text,
+                business_hours_updated_at=next_hours_updated_at,
                 visit_status=DB_UNSET,
                 latitude=lat_arg,
                 longitude=lng_arg,
@@ -493,17 +723,17 @@ def run_tabelog_patrol(
             "previous_status": previous_status,
             "status": next_status,
             "changed": status_changed,
-            "badge_text": result.badge_text,
+            "badge_text": effective_badge_text,
         }
         safe_relocated_url = sanitize_url(result.relocated_url)
         if safe_relocated_url:
             item["relocated_url"] = safe_relocated_url
 
-        if result.status == "closed":
+        if effective_status == "closed":
             closed_list.append(item)
-        elif result.status == "relocated":
+        elif effective_status == "relocated":
             relocated_list.append(item)
-        elif result.status == "paused":
+        elif effective_status == "paused":
             paused_list.append(item)
 
         if status_changed and next_status in FLAGGED_STATUSES:
@@ -538,6 +768,8 @@ def run_tabelog_patrol(
         "newly_flagged": newly_flagged,
         "coords_updated": coords_updated,
         "hours_updated": hours_updated,
+        "prices_updated": prices_updated,
+        "images_cached": images_cached,
         "alert_message": alert_message or None,
         "notified": notified,
         "notify_transport": notify_transport,
@@ -555,6 +787,8 @@ def format_cli_summary(summary: Mapping[str, Any]) -> str:
             f"newly_flagged={len(summary.get('newly_flagged') or ())} "
             f"coords_updated={len(summary.get('coords_updated') or ())} "
             f"hours_updated={len(summary.get('hours_updated') or ())} "
+            f"prices_updated={len(summary.get('prices_updated') or ())} "
+            f"images_cached={len(summary.get('images_cached') or ())} "
             f"notified={summary.get('notified', False)}"
         )
     ]
@@ -582,8 +816,12 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
     parser.add_argument(
         "--limit",
         type=int,
-        default=default_limit,
-        help=f"Maximum restaurants to check per run (clamped to {MIN_PATROL_LIMIT}..{MAX_PATROL_LIMIT}; default: {default_limit}).",
+        default=None,
+        help=(
+            f"Maximum restaurants to check per run (clamped to {MIN_PATROL_LIMIT}..{MAX_PATROL_LIMIT}, "
+            f"or up to {MAX_BACKFILL_LIMIT} with --backfill; default: {default_limit}, "
+            f"or {DEFAULT_BACKFILL_LIMIT} with --backfill)."
+        ),
     )
     parser.add_argument(
         "--delay",
@@ -600,6 +838,14 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
         "--no-notify",
         action="store_true",
         help="Persist DB updates without sending Discord notifications.",
+    )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help=(
+            f"Backfill shops missing hours, budgets, coordinates, or local cached images "
+            f"(default limit: {DEFAULT_BACKFILL_LIMIT}, max: {MAX_BACKFILL_LIMIT})."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -623,14 +869,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = build_parser(os.environ)
     args = parser.parse_args(argv)
+    default_limit = clamp_patrol_limit(_env_int(os.environ, "PATROL_LIMIT", DEFAULT_PATROL_LIMIT))
+    effective_limit = (
+        args.limit
+        if args.limit is not None
+        else (DEFAULT_BACKFILL_LIMIT if args.backfill else default_limit)
+    )
 
     db = RestaurantDB(str(resolve_db_path(env=os.environ)))
     summary = run_tabelog_patrol(
         db,
-        limit=args.limit,
+        limit=effective_limit,
         delay_seconds=args.delay,
         dry_run=args.dry_run,
         no_notify=args.no_notify,
+        backfill=args.backfill,
         env=os.environ,
     )
 

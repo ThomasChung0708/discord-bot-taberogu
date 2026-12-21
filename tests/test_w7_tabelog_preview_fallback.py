@@ -305,7 +305,7 @@ class Wave7TabelogPreviewFallbackTests(unittest.IsolatedAsyncioTestCase):
         mock_post.assert_called_once()
         self.assertEqual(
             mock_post.call_args.kwargs["headers"]["X-Goog-FieldMask"],
-            "places.location,places.googleMapsUri,places.regularOpeningHours.weekdayDescriptions",
+            extractor.GOOGLE_PLACES_FULL_FIELD_MASK,
         )
         self.assertEqual(mock_post.call_args.kwargs["json"]["textQuery"], "台湾茶房 e～one 大宮")
 
@@ -482,6 +482,7 @@ class Wave7TabelogPreviewFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             requested_masks,
             [
+                extractor.GOOGLE_PLACES_FULL_FIELD_MASK,
                 "places.location,places.googleMapsUri,places.regularOpeningHours.weekdayDescriptions",
                 "places.location,places.googleMapsUri",
             ],
