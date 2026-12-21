@@ -3,7 +3,7 @@ from __future__ import annotations
 """Discord UI views, modals, embed builders, and list pagination helpers."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import re
 
@@ -16,6 +16,7 @@ from recommend_views import (
     QuickVisitShopSelectView,
     RecommendationActionState,
     RecommendationActionView,
+    build_shortlist_map_url,
 )
 
 DISCORD_SELECT_PAGE_SIZE = 25
@@ -709,6 +710,336 @@ class CommentRestaurantSelectView(discord.ui.View):
         await interaction.response.edit_message(content=self.prompt_content(), view=self)
 
 
+def _is_ephemeral_message(message: object | None) -> bool:
+    return bool(getattr(getattr(message, "flags", None), "ephemeral", False))
+
+
+async def _send_ephemeral(interaction: discord.Interaction, content: str) -> None:
+    send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+    await send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+class SavedRestaurantEditModal(discord.ui.Modal):
+    """Modal for quick-editing a saved restaurant's category and area."""
+
+    def __init__(
+        self,
+        restaurant: Restaurant,
+        *,
+        on_submit_fn: Callable[[discord.Interaction, int, str, str | None], Awaitable[None]],
+        is_allowed_channel_fn: Callable[[discord.Interaction], bool] | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        super().__init__(title="修改分類與地區", timeout=timeout)
+        self.restaurant = restaurant
+        self.on_submit_fn = on_submit_fn
+        self._is_allowed_channel_fn = is_allowed_channel_fn
+        self.category_input = discord.ui.TextInput(
+            label="料理分類",
+            default=(restaurant.category or "")[:60],
+            required=True,
+            max_length=60,
+        )
+        self.area_input = discord.ui.TextInput(
+            label="地區",
+            default=(restaurant.area or "")[:60],
+            required=False,
+            max_length=60,
+        )
+        self.add_item(self.category_input)
+        self.add_item(self.area_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if self._is_allowed_channel_fn is not None and not self._is_allowed_channel_fn(interaction):
+            await _send_ephemeral(interaction, "目前無法在此頻道使用這個操作。")
+            return
+        category = self.category_input.value.strip()
+        area = self.area_input.value.strip() or None
+        if not category:
+            await _send_ephemeral(interaction, "料理分類不可為空。")
+            return
+        await self.on_submit_fn(interaction, self.restaurant.id, category, area)
+
+
+class _SavedVisitReviewModal(QuickVisitReviewModal):
+    def __init__(self, restaurant: Restaurant, action_view: SavedRestaurantActionView) -> None:
+        self._saved_restaurant: Restaurant | None = None
+
+        async def _submit(
+            restaurant_id: int,
+            note: str,
+            author: str,
+            source_message_id: int | None,
+        ) -> Restaurant | None:
+            self._saved_restaurant = await action_view._save_visit(
+                restaurant_id, note, author, source_message_id,
+            )
+            return self._saved_restaurant
+
+        super().__init__(restaurant, on_submit_fn=_submit, japanese=False)
+        self.action_view = action_view
+        self.source_message_id = action_view.message_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.action_view.check_channel(interaction):
+            return
+        self.action_view.attach_message(getattr(interaction, "message", None))
+        if self.source_message_id is None:
+            self.source_message_id = self.action_view.message_id
+        try:
+            await super().on_submit(interaction)
+        except Exception:
+            await self.action_view.deny(interaction, "儲存失敗，請再試一次。")
+            return
+        if self._saved_restaurant is not None:
+            await self.action_view.refresh_message(interaction)
+
+
+class SavedRestaurantActionView(discord.ui.View):
+    """Quick action bar attached to newly saved restaurant replies."""
+
+    def __init__(
+        self,
+        restaurant: Restaurant,
+        *,
+        get_db_fn: Callable[[], object],
+        is_allowed_channel_fn: Callable[[discord.Interaction], bool],
+        mark_visit_status_fn: Callable[[int, str], Restaurant | None],
+        update_category_area_fn: Callable[[int, str, str | None], Restaurant | None],
+        render_embed_fn: Callable[[Restaurant], discord.Embed] = restaurant_embed,
+        public_map_url: str | None = None,
+        public_web_url: str | None = None,
+        message_id: int | None = None,
+        timeout: float = 600.0,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.restaurant = restaurant
+        self.message_id: int | None = message_id
+        self._message: object | None = None
+        self._action_lock = asyncio.Lock()
+        self._get_db_fn = get_db_fn
+        self._is_allowed_channel_fn = is_allowed_channel_fn
+        self._mark_visit_status_fn = mark_visit_status_fn
+        self._update_category_area_fn = update_category_area_fn
+        self._render_embed_fn = render_embed_fn
+        self._public_map_url = public_map_url
+        self._public_web_url = public_web_url
+        self.visit_button: discord.ui.Button | None = None
+        self.add_note_button: discord.ui.Button | None = None
+        self.edit_button: discord.ui.Button | None = None
+        self.map_link_button: discord.ui.Button | None = None
+        self._rebuild_items()
+
+    def attach_message(self, message: object | None) -> None:
+        if message is None:
+            return
+        msg_id = getattr(message, "id", None)
+        if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+            self.message_id = msg_id
+        if callable(getattr(message, "edit", None)) and not _is_ephemeral_message(message):
+            self._message = message
+
+    def _rebuild_items(self) -> None:
+        self.clear_items()
+        visited = (getattr(self.restaurant, "visit_status", "wishlist") or "wishlist") == "visited"
+        if visited:
+            visit_btn = discord.ui.Button(
+                label="📌 改回想去",
+                style=discord.ButtonStyle.secondary,
+                row=0,
+            )
+            visit_btn.callback = self._on_mark_wishlist
+            self.visit_button = visit_btn
+            self.add_item(visit_btn)
+
+            note_btn = discord.ui.Button(
+                label="💬 追加心得",
+                style=discord.ButtonStyle.secondary,
+                row=0,
+            )
+            note_btn.callback = self._on_mark_visited
+            self.add_note_button = note_btn
+            self.add_item(note_btn)
+        else:
+            visit_btn = discord.ui.Button(
+                label="✅ 改標已吃過／留評",
+                style=discord.ButtonStyle.success,
+                row=0,
+            )
+            visit_btn.callback = self._on_mark_visited
+            self.visit_button = visit_btn
+            self.add_note_button = None
+            self.add_item(visit_btn)
+
+        edit_btn = discord.ui.Button(
+            label="✏️ 改分類／地區",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        edit_btn.callback = self._on_edit
+        self.edit_button = edit_btn
+        self.add_item(edit_btn)
+
+        map_url = build_shop_map_url(self._public_map_url, self._public_web_url, self.restaurant.id)
+        if map_url:
+            self.map_link_button = discord.ui.Button(
+                style=discord.ButtonStyle.link,
+                label="🗺️ 查看地圖",
+                url=map_url,
+                row=0,
+            )
+            self.add_item(self.map_link_button)
+        else:
+            self.map_link_button = None
+
+    async def deny(self, interaction: discord.Interaction, content: str) -> None:
+        await _send_ephemeral(interaction, content)
+
+    async def check_channel(self, interaction: discord.Interaction) -> bool:
+        if self.is_finished() or not self._is_allowed_channel_fn(interaction):
+            await self.deny(interaction, "目前無法在此頻道使用這個操作。")
+            return False
+        return True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.check_channel(interaction)
+
+    async def refresh_message(self, interaction: discord.Interaction | None = None) -> None:
+        msg = getattr(interaction, "message", None) if interaction is not None else None
+        if msg is not None and callable(getattr(msg, "edit", None)) and not _is_ephemeral_message(msg):
+            target = msg
+        elif self._message is not None and callable(getattr(self._message, "edit", None)) and not _is_ephemeral_message(self._message):
+            target = self._message
+        else:
+            return
+        try:
+            await target.edit(embed=self._render_embed_fn(self.restaurant), view=self)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    async def _on_mark_visited(self, interaction: discord.Interaction) -> None:
+        if not await self.check_channel(interaction):
+            return
+        self.attach_message(getattr(interaction, "message", None))
+        await interaction.response.send_modal(_SavedVisitReviewModal(self.restaurant, self))
+
+    async def _save_visit(
+        self,
+        restaurant_id: int,
+        note: str,
+        author: str,
+        source_message_id: int | None,
+    ) -> Restaurant | None:
+        async with self._action_lock:
+            updated = await asyncio.to_thread(
+                self._save_visit_sync, restaurant_id, note, author, source_message_id,
+            )
+            if updated is not None:
+                self.restaurant = updated
+                self._rebuild_items()
+            return updated
+
+    def _save_visit_sync(
+        self,
+        restaurant_id: int,
+        note: str,
+        author: str,
+        source_message_id: int | None,
+    ) -> Restaurant | None:
+        restaurant = self._mark_visit_status_fn(restaurant_id, "visited")
+        if restaurant is not None and note:
+            database = self._get_db_fn()
+            already_saved = any(
+                item.source_message_id == source_message_id
+                and item.created_by == author
+                and item.comment == note
+                for item in database.comments_for(restaurant_id)
+            )
+            if not already_saved:
+                restaurant = database.append_comment(
+                    restaurant_id=restaurant_id,
+                    comment=note,
+                    created_by=author,
+                    source_message_id=source_message_id,
+                )
+        return restaurant
+
+    async def _on_mark_wishlist(self, interaction: discord.Interaction) -> None:
+        if not await self.check_channel(interaction):
+            return
+        self.attach_message(getattr(interaction, "message", None))
+        try:
+            async with self._action_lock:
+                updated = await asyncio.to_thread(
+                    self._mark_visit_status_fn, self.restaurant.id, "wishlist",
+                )
+        except Exception:
+            await self.deny(interaction, "更新失敗，請再試一次。")
+            return
+        if updated is None:
+            await self.deny(interaction, "找不到這間餐廳，可能已被刪除了。")
+            return
+        self.restaurant = updated
+        self._rebuild_items()
+        edit_message = getattr(interaction.response, "edit_message", None)
+        if (
+            not interaction.response.is_done()
+            and callable(edit_message)
+            and not _is_ephemeral_message(getattr(interaction, "message", None))
+        ):
+            await edit_message(embed=self._render_embed_fn(updated), view=self)
+            return
+        await self.refresh_message(interaction)
+        name = discord.utils.escape_markdown(updated.name)
+        await self.deny(interaction, f"已將 **{name}** 改回想去（口袋名單）。")
+
+    async def _on_edit(self, interaction: discord.Interaction) -> None:
+        if not await self.check_channel(interaction):
+            return
+        self.attach_message(getattr(interaction, "message", None))
+        await interaction.response.send_modal(
+            SavedRestaurantEditModal(
+                self.restaurant,
+                on_submit_fn=self._submit_edit,
+                is_allowed_channel_fn=self._is_allowed_channel_fn,
+            )
+        )
+
+    async def _submit_edit(
+        self,
+        interaction: discord.Interaction,
+        restaurant_id: int,
+        category: str,
+        area: str | None,
+    ) -> None:
+        if not await self.check_channel(interaction):
+            return
+        self.attach_message(getattr(interaction, "message", None))
+        if not interaction.response.is_done():
+            await interaction.response.defer(thinking=True, ephemeral=True)
+        try:
+            async with self._action_lock:
+                updated = await asyncio.to_thread(
+                    self._update_category_area_fn, restaurant_id, category, area,
+                )
+        except Exception:
+            await self.deny(interaction, "更新失敗，請再試一次。")
+            return
+        if updated is None:
+            await self.deny(interaction, "找不到這間餐廳，可能已被刪除了。")
+            return
+        self.restaurant = updated
+        self._rebuild_items()
+        await self.refresh_message(interaction)
+        name = discord.utils.escape_markdown(updated.name)
+        await self.deny(interaction, f"已更新 **{name}** 的分類與地區。")
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+
+
 @dataclass
 class RecommendationReply:
     content: str
@@ -731,6 +1062,7 @@ class BotRecommendationActionView(RecommendationActionView):
         mark_visit_status_fn: Callable[[int, str], Restaurant | None],
         is_recommendable_fn: Callable[[Restaurant], bool] = _default_is_recommendable,
         trim_message_fn: Callable[[str], str] = trim_discord_message,
+        public_map_url: str | None = None,
     ) -> None:
         self.message_id: int | None = None
         self._visit_lock = asyncio.Lock()
@@ -740,6 +1072,11 @@ class BotRecommendationActionView(RecommendationActionView):
         self._mark_visit_status_fn = mark_visit_status_fn
         self._is_recommendable_fn = is_recommendable_fn
         self._trim_message_fn = trim_message_fn
+        shortlist_map_url_fn = (
+            (lambda ids: build_shortlist_map_url(public_map_url, ids))
+            if public_map_url
+            else None
+        )
 
         def render(restaurants, japanese, cycled):
             notice = ("候補を一周しました。" if japanese else "已看過全部店家，重新輪替。") if cycled else ""
@@ -753,6 +1090,7 @@ class BotRecommendationActionView(RecommendationActionView):
             render_reroll_fn=render,
             format_lucky_draw_fn=lambda r, japanese: reply.cards[r.id],
             on_visit_review_fn=self.save_visit,
+            shortlist_map_url_fn=shortlist_map_url_fn,
         )
 
     async def deny(self, interaction: discord.Interaction, content: str) -> None:
@@ -931,6 +1269,7 @@ def recommendation_delivery(
     mark_visit_status_fn: Callable[[int, str], Restaurant | None] | None = None,
     is_recommendable_fn: Callable[[Restaurant], bool] = _default_is_recommendable,
     trim_message_fn: Callable[[str], str] = trim_discord_message,
+    public_map_url: str | None = None,
 ) -> tuple[str, BotRecommendationActionView | None]:
     if not isinstance(reply, RecommendationReply):
         return reply, None
@@ -958,4 +1297,5 @@ def recommendation_delivery(
         mark_visit_status_fn=mark_visit_status_fn,
         is_recommendable_fn=is_recommendable_fn,
         trim_message_fn=trim_message_fn,
+        public_map_url=public_map_url,
     )

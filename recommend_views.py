@@ -5,10 +5,12 @@ import inspect
 import random
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import discord
 
 from db import Restaurant
+from url_utils import sanitize_url
 
 
 VisitReviewFn = Callable[[int, str, str, int | None], Awaitable[Restaurant | None]]
@@ -51,6 +53,34 @@ def pick_lucky_draw_id(
     choices = [rid for rid in state.candidate_ids if rid != state.last_drawn_id]
     state.last_drawn_id = (rng or random).choice(choices or state.candidate_ids)
     return state.last_drawn_id
+
+
+def build_shortlist_map_url(public_map_url: str | None, ids: Sequence[int]) -> str | None:
+    """Build a safe http/https map URL with deduplicated positive ?ids=12,35,63."""
+    raw_map = public_map_url.strip() if isinstance(public_map_url, str) else ""
+    safe_base = sanitize_url(raw_map) if raw_map else None
+    if not safe_base:
+        return None
+    clean_ids: list[str] = []
+    seen: set[int] = set()
+    for rid in ids:
+        if isinstance(rid, bool) or not isinstance(rid, int) or rid <= 0 or rid in seen:
+            continue
+        seen.add(rid)
+        clean_ids.append(str(rid))
+    if not clean_ids:
+        return None
+    parsed = urlsplit(safe_base)
+    path = parsed.path or "/map"
+    pairs = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key not in {"ids", "shop"}
+    ]
+    pairs.append(("ids", ",".join(clean_ids)))
+    return sanitize_url(
+        urlunsplit((parsed.scheme, parsed.netloc, path, urlencode(pairs, safe=","), parsed.fragment))
+    )
 
 
 def default_lucky_draw_message(restaurant: Restaurant, *, japanese: bool = False) -> str:
@@ -159,7 +189,9 @@ class RecommendationActionView(discord.ui.View):
         resolve_restaurants_fn: Callable[[Sequence[int]], Sequence[Restaurant]],
         render_reroll_fn: Callable[[Sequence[Restaurant], bool, bool], Awaitable[str] | str],
         format_lucky_draw_fn: Callable[[Restaurant, bool], str] | None = None,
-        on_visit_review_fn: VisitReviewFn, timeout: float = 600.0,
+        on_visit_review_fn: VisitReviewFn,
+        shortlist_map_url_fn: Callable[[Sequence[int]], str | None] | None = None,
+        timeout: float = 600.0,
     ) -> None:
         super().__init__(timeout=timeout)
         self.state = state
@@ -167,7 +199,9 @@ class RecommendationActionView(discord.ui.View):
         self.render_reroll_fn = render_reroll_fn
         self.format_lucky_draw_fn = format_lucky_draw_fn
         self.on_visit_review_fn = on_visit_review_fn
+        self.shortlist_map_url_fn = shortlist_map_url_fn
         self._reroll_lock = asyncio.Lock()
+        self.shortlist_map_button: discord.ui.Button | None = None
         self.reroll_button = discord.ui.Button(
             label="🔄 次の候補" if state.japanese else "🔄 換一批",
             style=discord.ButtonStyle.secondary, row=0,
@@ -192,6 +226,25 @@ class RecommendationActionView(discord.ui.View):
         self.reroll_button.disabled = len(state.candidate_ids) <= len(state.current_ids)
         self.lucky_draw_button.disabled = not state.candidate_ids
         self.quick_visit_button.disabled = not state.current_ids
+        if self.shortlist_map_url_fn is None:
+            return
+        raw_url = self.shortlist_map_url_fn(state.current_ids)
+        safe_url = sanitize_url(raw_url) if raw_url else None
+        if safe_url:
+            label = "🗺️ 候補を地図で見る" if state.japanese else "🗺️ 開啟推薦地圖"
+            if self.shortlist_map_button is None:
+                self.shortlist_map_button = discord.ui.Button(
+                    style=discord.ButtonStyle.link, label=label, url=safe_url, row=0,
+                )
+                self.add_item(self.shortlist_map_button)
+            else:
+                self.shortlist_map_button.url = safe_url
+                self.shortlist_map_button.label = label
+                if self.shortlist_map_button not in self.children:
+                    self.add_item(self.shortlist_map_button)
+        elif self.shortlist_map_button is not None:
+            self.remove_item(self.shortlist_map_button)
+            self.shortlist_map_button = None
 
     async def _on_reroll(self, interaction: discord.Interaction) -> None:
         if not interaction.response.is_done():

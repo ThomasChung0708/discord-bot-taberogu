@@ -49,8 +49,9 @@ from bot_recommend import (
 import bot_views as _bot_views
 from bot_views import (
     BotQuickVisitModal, CommentRestaurantSearchModal, DISCORD_MESSAGE_SAFE_LIMIT,
-    DISCORD_SELECT_PAGE_SIZE, RecommendationReply, RestaurantListView, TABELOG_STATUS_BADGES,
-    VISIT_STATUS_LABELS, filter_restaurants_by_keyword, format_comment_messages,
+    DISCORD_SELECT_PAGE_SIZE, RecommendationReply, RestaurantListView,
+    SavedRestaurantEditModal, TABELOG_STATUS_BADGES, VISIT_STATUS_LABELS,
+    build_shortlist_map_url, filter_restaurants_by_keyword, format_comment_messages,
     format_patrol_tabelog_summary, format_restaurant_list_line, format_restaurant_status_tags,
     paginate_restaurant_list, trim_discord_message, unique_areas,
 )
@@ -255,6 +256,18 @@ class CommentRestaurantSelectView(_bot_views.CommentRestaurantSelectView):
         super().__init__(restaurants, comment, created_by, source_message_id, **kwargs)
 
 
+class SavedRestaurantActionView(_bot_views.SavedRestaurantActionView):
+    def __init__(self, restaurant: Restaurant, **kwargs) -> None:
+        kwargs.setdefault("get_db_fn", lambda: db)
+        kwargs.setdefault("is_allowed_channel_fn", is_allowed_interaction_channel)
+        kwargs.setdefault("mark_visit_status_fn", mark_restaurant_visit_status)
+        kwargs.setdefault("update_category_area_fn", update_restaurant_category_area)
+        kwargs.setdefault("render_embed_fn", restaurant_embed)
+        kwargs.setdefault("public_map_url", PUBLIC_MAP_URL)
+        kwargs.setdefault("public_web_url", PUBLIC_WEB_URL)
+        super().__init__(restaurant, **kwargs)
+
+
 class BotRecommendationActionView(_bot_views.BotRecommendationActionView):
     def __init__(self, state: RecommendationActionState, reply: RecommendationReply, **kwargs) -> None:
         kwargs.setdefault("get_db_fn", lambda: db)
@@ -262,14 +275,21 @@ class BotRecommendationActionView(_bot_views.BotRecommendationActionView):
         kwargs.setdefault("mark_visit_status_fn", mark_restaurant_visit_status)
         kwargs.setdefault("is_recommendable_fn", is_recommendable_restaurant)
         kwargs.setdefault("trim_message_fn", trim_discord_message)
+        kwargs.setdefault("public_map_url", PUBLIC_MAP_URL)
         super().__init__(state, reply, **kwargs)
 
 
 def recommendation_delivery(
     reply: str | RecommendationReply, request: str, owner_id: int | None, channel_id: int | None,
+    *, public_map_url: str | None = None,
 ) -> tuple[str, BotRecommendationActionView | None]:
+    resolved_map_url = PUBLIC_MAP_URL if public_map_url is None else public_map_url
     return _bot_views.recommendation_delivery(
-        reply, request, owner_id, channel_id, action_view_factory=BotRecommendationActionView,
+        reply, request, owner_id, channel_id,
+        action_view_factory=lambda state, rec_reply: BotRecommendationActionView(
+            state, rec_reply, public_map_url=resolved_map_url,
+        ),
+        public_map_url=resolved_map_url,
     )
 
 
@@ -542,6 +562,7 @@ def _store_extracted_restaurant(
         price_updated_at=getattr(result, "price_updated_at", None),
         business_hours_text=getattr(result, "business_hours_text", None),
         business_hours_updated_at=getattr(result, "business_hours_updated_at", None),
+        visit_status=normalize_visit_status(getattr(result, "visit_status", None) or "wishlist"),
         latitude=wave2["latitude"],
         longitude=wave2["longitude"],
         business_hours_json=wave2["business_hours_json"],
@@ -732,6 +753,47 @@ async def reject_disallowed_interaction_channel(interaction: discord.Interaction
 
 
 UNFURL_POLL_DELAYS = (1.5, 2.0, 2.5)
+_pending_unfurl_events: dict[int, asyncio.Event] = {}
+
+
+@client.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
+    msg_id = getattr(payload, "message_id", None)
+    event = _pending_unfurl_events.get(msg_id) if msg_id is not None else None
+    if event is None:
+        return
+    data = getattr(payload, "data", None)
+    if not isinstance(data, dict) or data.get("embeds"):
+        event.set()
+
+
+async def _wait_for_unfurl_or_delay(delay: float, event: asyncio.Event) -> None:
+    if event.is_set():
+        return
+    sleep_task = asyncio.create_task(asyncio.sleep(delay))
+    event_task = asyncio.create_task(event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {sleep_task, event_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        for task in done:
+            task.result()
+    except BaseException:
+        for task in (sleep_task, event_task):
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        raise
 
 
 async def _refetch_message_with_embeds(
@@ -749,19 +811,26 @@ async def _refetch_message_with_embeds(
 
     poll_delays = UNFURL_POLL_DELAYS if delays is None else delays
     latest = message
-    for delay in poll_delays:
-        await asyncio.sleep(delay)
-        try:
-            fetched = fetch_message(message_id)
-            if inspect.isawaitable(fetched):
-                fetched = await fetched
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException, OSError):
-            return latest
-        if fetched is not None:
-            latest = fetched
-            if getattr(fetched, "embeds", None):
-                return fetched
-    return latest
+    event = asyncio.Event()
+    _pending_unfurl_events[message_id] = event
+    try:
+        for delay in poll_delays:
+            await _wait_for_unfurl_or_delay(delay, event)
+            event.clear()
+            try:
+                fetched = fetch_message(message_id)
+                if inspect.isawaitable(fetched):
+                    fetched = await fetched
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, OSError):
+                return latest
+            if fetched is not None:
+                latest = fetched
+                if getattr(fetched, "embeds", None):
+                    return fetched
+        return latest
+    finally:
+        if _pending_unfurl_events.get(message_id) is event:
+            _pending_unfurl_events.pop(message_id, None)
 
 
 async def auto_save_restaurant_from_message(message: discord.Message) -> None:
@@ -833,11 +902,15 @@ async def auto_save_restaurant_from_message(message: discord.Message) -> None:
         created_by="auto-save",
         recommended_by=getattr(message.author, "display_name", str(message.author)),
     )
-    await message.reply(
+    view = SavedRestaurantActionView(restaurant) if restaurant else None
+    sent = await message.reply(
         f"已自動儲存這間餐廳。餐廳 ID：{restaurant_id}\n推薦者：{message.author.display_name}",
         embed=restaurant_embed(restaurant) if restaurant else None,
+        view=view,
         mention_author=False,
     )
+    if view is not None:
+        view.attach_message(sent)
 
 
 @client.tree.context_menu(name="保存餐廳資訊")
@@ -923,11 +996,16 @@ async def save_extracted_restaurant(
         recommended_by=recommended_by,
     )
     recommender_line = f"\n推薦者：{recommended_by}" if recommended_by else ""
-    await interaction.followup.send(
+    view = SavedRestaurantActionView(restaurant) if restaurant else None
+    sent = await interaction.followup.send(
         f"已儲存這間餐廳。餐廳 ID：{restaurant_id}{recommender_line}",
         embed=restaurant_embed(restaurant) if restaurant else None,
+        view=view,
         ephemeral=False,
+        wait=True,
     )
+    if view is not None:
+        view.attach_message(sent)
 
 
 async def snippets_for_target_message(message: discord.Message) -> list[MessageSnippet]:
@@ -1071,6 +1149,7 @@ async def send_recommendation_interaction(interaction: discord.Interaction, requ
     )
     content, view = recommendation_delivery(
         content, request, getattr(getattr(interaction, "user", None), "id", None), interaction.channel_id,
+        public_map_url=PUBLIC_MAP_URL,
     )
     sent = await interaction.followup.send(
         content, ephemeral=False, allowed_mentions=discord.AllowedMentions.none(), wait=True, view=view,
@@ -1205,6 +1284,7 @@ async def send_recommendations(
         response, request,
         getattr(getattr(target, "author", None), "id", None),
         getattr(getattr(target, "channel", None), "id", None),
+        public_map_url=PUBLIC_MAP_URL,
     )
     if view is not None:
         view.message_id = getattr(status, "id", None)
@@ -1321,6 +1401,43 @@ def mark_restaurant_visit_status(restaurant_id: int, status: str) -> Restaurant 
         visit_status=normalize_visit_status(status),
         latitude=DB_UNSET, longitude=DB_UNSET, business_hours_json=DB_UNSET,
         tabelog_status=DB_UNSET, tabelog_status_checked_at=DB_UNSET,
+    )
+
+
+def update_restaurant_category_area(
+    restaurant_id: int, category: str, area: str | None,
+) -> Restaurant | None:
+    restaurant = db.get(restaurant_id)
+    if not restaurant:
+        return None
+    return db.update_restaurant(
+        restaurant_id=restaurant_id,
+        name=restaurant.name,
+        category=category,
+        area=area,
+        tabelog_url=restaurant.tabelog_url,
+        google_maps_url=restaurant.google_maps_url,
+        comments=None,
+        keywords=list(dict.fromkeys([*restaurant.keywords, *restaurant.tags])),
+        recommended_by=restaurant.recommended_by,
+        image_url=restaurant.image_url,
+        lunch_budget_text=restaurant.lunch_budget_text,
+        lunch_budget_min=restaurant.lunch_budget_min,
+        lunch_budget_max=restaurant.lunch_budget_max,
+        dinner_budget_text=restaurant.dinner_budget_text,
+        dinner_budget_min=restaurant.dinner_budget_min,
+        dinner_budget_max=restaurant.dinner_budget_max,
+        price_updated_at=restaurant.price_updated_at,
+        business_hours_text=restaurant.business_hours_text,
+        business_hours_updated_at=restaurant.business_hours_updated_at,
+        visit_status=DB_UNSET,
+        latitude=DB_UNSET,
+        longitude=DB_UNSET,
+        business_hours_json=(
+            restaurant.business_hours_json if restaurant.business_hours_json is not None else DB_UNSET
+        ),
+        tabelog_status=DB_UNSET,
+        tabelog_status_checked_at=DB_UNSET,
     )
 
 
