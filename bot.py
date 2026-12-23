@@ -94,6 +94,7 @@ PUBLIC_MAP_URL = os.getenv("PUBLIC_MAP_URL", "https://discord-bottaberogudb.org/
 AUTO_SAVE_RESTAURANT_LINKS = os.getenv("AUTO_SAVE_RESTAURANT_LINKS", "true").strip().lower() not in {"0", "false", "no", "off"}
 ALLOWED_TEXT_CHANNEL_NAMES = {name.strip() for name in os.getenv("ALLOWED_TEXT_CHANNEL_NAMES", "食べログ").split(",") if name.strip()}
 ALLOWED_TEXT_CHANNEL_IDS = {int(cid.strip()) for cid in os.getenv("ALLOWED_TEXT_CHANNEL_IDS", "").split(",") if cid.strip().isdigit()}
+INGEST_API_SKIP_BOT_IDS = {int(uid.strip()) for uid in os.getenv("INGEST_API_SKIP_BOT_IDS", "").split(",") if uid.strip().isdigit()}
 CHAT_MEMORY_ENABLED = os.getenv("CHAT_MEMORY_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
 CHAT_MEMORY_RAW_LIMIT = int(os.getenv("CHAT_MEMORY_RAW_LIMIT", "100"))
 CHAT_MEMORY_SUMMARY_BATCH = int(os.getenv("CHAT_MEMORY_SUMMARY_BATCH", "50"))
@@ -540,7 +541,7 @@ def _store_extracted_restaurant(
     recommended_by: str | None,
 ) -> tuple[int, Restaurant | None]:
     wave2 = _extracted_wave2_fields(result)
-    restaurant_id = db.add_restaurant(
+    restaurant_id, _action, restaurant = db.upsert_restaurant_idempotent(
         name=result.name,
         category=result.category,
         area=result.area,
@@ -568,7 +569,7 @@ def _store_extracted_restaurant(
         business_hours_json=wave2["business_hours_json"],
         tabelog_status=wave2["tabelog_status"],
     )
-    return restaurant_id, db.get(restaurant_id)
+    return restaurant_id, restaurant
 
 
 class RestaurantBot(discord.Client):
@@ -598,6 +599,8 @@ async def on_message(message: discord.Message) -> None:
     if not is_allowed_text_channel(message):
         return
     if getattr(message.author, "bot", False):
+        if getattr(message.author, "id", None) in INGEST_API_SKIP_BOT_IDS:
+            return
         if AUTO_SAVE_RESTAURANT_LINKS and message_has_restaurant_candidate(message):
             await auto_save_restaurant_from_message(message)
         return

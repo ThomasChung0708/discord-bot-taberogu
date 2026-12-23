@@ -68,6 +68,10 @@ PATROL_LIMIT=8
 PATROL_DELAY_SECONDS=1.5
 PATROL_NOTIFY_CHANNEL_ID=
 PATROL_DISCORD_WEBHOOK_URL=
+INGEST_API_KEYS=
+INGEST_RATE_LIMIT_PER_MINUTE=30
+INGEST_NOTIFY_CHANNEL_ID=
+INGEST_API_SKIP_BOT_IDS=
 ```
 
 預設模型為 `gpt-6-luna`，繼續使用 Chat Completions。`OPENAI_REASONING_EFFORT` 未設定、留白或無效時，預設使用 `low`；無效值會記錄警告，但不輸出原值。可選 `none`、`low`、`medium`、`high`、`xhigh`、`max`，`none` 仍可明確指定。使用推理時會省略 temperature；模型拒絕選用參數時，保留逐項移除、重試與每模型快取機制。輸出額度包含推理 token，若出現空回覆請增加 `max_completion_tokens`。上線前請以代表性請求評估品質、延遲與成本。
@@ -78,6 +82,7 @@ PATROL_DISCORD_WEBHOOK_URL=
 - `GOOGLE_MAPS_API_KEY`：啟用 `/map` 的原生 Google Maps JavaScript API；留空或載入失敗時自動退回內建紙本風格互動地圖。
 - `GOOGLE_MAPS_SERVER_API_KEY`：伺服器端透過官方 Google Places Essentials（`places.location`）與 Geocoding API 補齊缺漏經緯度座標。
 - `PATROL_LIMIT`（預設 `8`）、`PATROL_DELAY_SECONDS`（預設 `1.5`）、`PATROL_NOTIFY_CHANNEL_ID`、`PATROL_DISCORD_WEBHOOK_URL`：供選用定時巡檢腳本 `patrol_runner.py` 與 `discord-tabelog-patrol.timer` 使用。
+- `INGEST_API_KEYS`、`INGEST_RATE_LIMIT_PER_MINUTE`（預設 `30`）、`INGEST_NOTIFY_CHANNEL_ID`、`INGEST_API_SKIP_BOT_IDS`：供合作夥伴零 OpenAI REST 寫入端點 `POST /api/v1/ingest/restaurants` 與雙重保存防護使用；未設定 `INGEST_API_KEYS` 時端點預設回傳 `503`。
 
 3. 安裝套件：
 
@@ -210,6 +215,17 @@ GOOGLE_SHEETS_WORKSHEET=restaurants
 
 6. Discord 輸入 `/sync_google_sheet`。
 7. 到 Google My Maps 匯入該 Google Sheet，選 `name`、`area` 或 `google_maps_url` 作為定位資料。
+
+## 合作夥伴餐廳寫入 API
+
+`admin_app.py` 提供零 OpenAI 呼叫的合作夥伴寫入端點 `POST /api/v1/ingest/restaurants`，讓可信任的外部工具（例如 `奶辰吃拉麵` 或個人自動化腳本）直接將結構化餐廳資料寫入 SQLite，並透過 Google Places 補齊缺漏資訊與本機快取圖片：
+
+- **獨立 Bearer Token 驗證**：在 `.env` 設定 `INGEST_API_KEYS`（格式 `<合作夥伴名稱>:<密鑰>`，多組以逗號分隔），與 `/admin` cookie 驗證完全隔離；未設定時回傳 `503`，缺少或錯誤 token 回傳 `401`。
+- **滑動視窗限流**：由 `INGEST_RATE_LIMIT_PER_MINUTE`（預設 `30`）依合作夥伴與來源 IP 限流，超額回傳 `429`。
+- **預設靜默入庫與可選 Discord 通知**：`notify_discord` 預設為 `false`（不發 Discord 訊息）；設為 `true` 時以無提及 Embed 發送到允許的頻道（`discord_channel_id` → `INGEST_NOTIFY_CHANNEL_ID` → 允許頻道名單）。
+- **多鍵冪等與防重複寫入**：依 `tabelog_url` → `google_place_id` → 正規化 `instagram_url` → `(name, area)` 收斂同一店家、不重複追加評論，並可在 `.env` 設定 `INGEST_API_SKIP_BOT_IDS` 讓 `bot.py` 自動保存跳過已改走 API 的外部機器人（右鍵「保存餐廳資訊」仍可使用）。
+
+完整欄位規格、冪等規則與 `curl`／Python／Node 範例請參閱 [合作夥伴餐廳寫入 API 規格書](docs/PARTNER_INGEST_API.md)。
 
 ## 管理後台
 

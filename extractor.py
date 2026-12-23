@@ -27,7 +27,12 @@ from bs4 import BeautifulSoup
 from openai import OpenAI
 
 from openai_util import create_chat_completion
-from url_utils import sanitize_url
+from url_utils import (
+    GOOGLE_MAPS_HOST_RE,
+    GOOGLE_PLACE_ID_RE,
+    extract_google_place_id,
+    sanitize_url,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -1170,33 +1175,6 @@ def _fetch_short_google_maps_final_url(url: str, *, timeout: int = 8) -> str | N
         return None
     final_url = getattr(resp, "url", None) or url
     return str(final_url)
-
-
-GOOGLE_PLACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
-GOOGLE_MAPS_HOST_RE = re.compile(r"^(?:(?:www|maps)\.)?google(?:\.[a-z]{2,3}){1,2}$", re.I)
-
-
-def extract_google_place_id(url: str | None) -> str | None:
-    """Extract and validate query_place_id or place_id from a Google Maps URL."""
-
-    if not url or not isinstance(url, str):
-        return None
-    raw_url = url.strip()
-    if not raw_url:
-        return None
-    parsed = urlparse(raw_url)
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not GOOGLE_MAPS_HOST_RE.fullmatch(host):
-        return None
-    query = parse_qs(parsed.query)
-    for key in ("query_place_id", "place_id"):
-        for raw in query.get(key, ()):
-            candidate = raw.strip()
-            if GOOGLE_PLACE_ID_RE.fullmatch(candidate):
-                return candidate
-    return None
 
 
 def extract_google_maps_query(url: str | None) -> str | None:

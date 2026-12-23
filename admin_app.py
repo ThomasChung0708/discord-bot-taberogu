@@ -34,9 +34,11 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, FastAPI, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from db import (
     Restaurant,
@@ -64,6 +66,14 @@ from hours_parser import (
     deserialize_business_hours,
     is_open_at,
     is_open_on_sunday,
+)
+from ingest_service import (
+    PartnerIngestPayload,
+    SlidingWindowRateLimiter,
+    authenticate_bearer_token,
+    ingest_partner_restaurant,
+    parse_ingest_api_keys,
+    parse_rate_limit_per_minute,
 )
 from sheets_sync import read_restaurants_from_sheet, sync_restaurants_to_sheet
 from url_utils import sanitize_url, validate_url
@@ -99,6 +109,7 @@ LOGIN_WINDOW = 15 * 60
 LOGIN_MAX_FAILURES = 5
 login_attempts: dict[str, tuple[list[float], float]] = {}
 login_lock = threading.Lock()
+ingest_rate_limiter = SlidingWindowRateLimiter()
 BACKUP_DIR_VALUE = os.getenv("BACKUP_DIR", "backups").strip() or "backups"
 BACKUP_DIR = Path(BACKUP_DIR_VALUE)
 if not BACKUP_DIR.is_absolute():
@@ -417,6 +428,83 @@ def admin_check(_: None = Depends(require_admin)) -> dict:
     """檢查管理密碼。"""
 
     return {"ok": True}
+
+
+def require_ingest_partner(request: Request) -> str:
+    """Authenticate external partner Bearer token and enforce sliding-window rate limits."""
+
+    configured_keys = parse_ingest_api_keys(os.getenv("INGEST_API_KEYS", ""))
+    if not configured_keys:
+        raise HTTPException(
+            status_code=503,
+            detail="尚未設定 INGEST_API_KEYS，合作夥伴寫入 API 目前未啟用。",
+        )
+    partner = authenticate_bearer_token(
+        request.headers.get("authorization"),
+        configured_keys,
+    )
+    if not partner:
+        raise HTTPException(
+            status_code=401,
+            detail="缺少或無效的 Bearer Token。",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    limit = parse_rate_limit_per_minute(os.getenv("INGEST_RATE_LIMIT_PER_MINUTE"))
+    client_ip = login_client_ip(request)
+    allowed, retry_after = ingest_rate_limiter.check_and_record(
+        [f"partner:{partner}", f"ip:{client_ip}"],
+        limit=limit,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="寫入請求過於頻繁，請稍後再試。",
+            headers={"Retry-After": str(retry_after)},
+        )
+    return partner
+
+
+@app.post("/api/v1/ingest/restaurants")
+async def ingest_partner_restaurant_endpoint(
+    request: Request,
+    partner: str = Depends(require_ingest_partner),
+) -> JSONResponse:
+    """Zero-OpenAI authenticated partner ingestion endpoint."""
+
+    try:
+        raw_body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="請求內容必須為有效的 JSON 物件。")
+    if not isinstance(raw_body, dict):
+        raise HTTPException(status_code=422, detail="請求內容必須為 JSON 物件。")
+    try:
+        payload = PartnerIngestPayload.model_validate(raw_body)
+    except ValidationError as exc:
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+
+    public_base_url = (
+        os.getenv("PUBLIC_BASE_URL", "").strip()
+        or os.getenv("PUBLIC_WEB_URL", "").strip()
+        or str(request.base_url)
+    ).rstrip("/")
+    server_api_key = os.getenv("GOOGLE_MAPS_SERVER_API_KEY", "").strip() or GOOGLE_MAPS_SERVER_API_KEY
+
+    outcome = await run_in_threadpool(
+        ingest_partner_restaurant,
+        db=db,
+        payload=payload,
+        partner_name=partner,
+        public_base_url=public_base_url,
+        env=os.environ,
+        serialize_public_restaurant=lambda item: restaurant_to_dict(item, internal=False),
+        cleanup_unused_image=cleanup_local_image,
+        google_maps_server_api_key=server_api_key,
+    )
+    return JSONResponse(
+        status_code=outcome.status_code,
+        content=outcome.body,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def parse_visit_status_filter(visit_status: str | None) -> str | None:
