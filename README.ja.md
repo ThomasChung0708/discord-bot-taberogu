@@ -68,6 +68,10 @@ PATROL_LIMIT=8
 PATROL_DELAY_SECONDS=1.5
 PATROL_NOTIFY_CHANNEL_ID=
 PATROL_DISCORD_WEBHOOK_URL=
+INGEST_API_KEYS=
+INGEST_RATE_LIMIT_PER_MINUTE=30
+INGEST_NOTIFY_CHANNEL_ID=
+INGEST_API_SKIP_BOT_IDS=
 ```
 
 デフォルトのモデルは `gpt-6-luna` で、引き続き Chat Completions を使用します。`OPENAI_REASONING_EFFORT` が未設定、空欄、または無効な値の場合は、デフォルトの `low` を使用します。無効な値の場合は警告を記録しますが、元の値は出力しません。`none`、`low`、`medium`、`high`、`xhigh`、`max` を選択でき、`none` も明示的に指定できます。推論を使用する場合は temperature を省略します。モデルがオプションのパラメータを受け付けない場合に、パラメータを一つずつ削除して再試行する仕組みと、モデルごとのキャッシュは維持しています。出力の上限には推論 token も含まれるため、空の応答が返る場合は `max_completion_tokens` を増やしてください。本番運用の前に、代表的なリクエストを使って品質、レイテンシ、コストを評価してください。
@@ -78,6 +82,7 @@ PATROL_DISCORD_WEBHOOK_URL=
 - `GOOGLE_MAPS_API_KEY`：`/map` で公式 Google Maps JavaScript API を有効化します。未設定または読み込み失敗時は自動的に内蔵の紙地図風インタラクティブ地図へフォールバックします。
 - `GOOGLE_MAPS_SERVER_API_KEY`：サーバー側で公式 Google Places Essentials（`places.location`）および Geocoding API を使って不足している緯度・経度を補完します。
 - `PATROL_LIMIT`（既定 `8`）、`PATROL_DELAY_SECONDS`（既定 `1.5`）、`PATROL_NOTIFY_CHANNEL_ID`、`PATROL_DISCORD_WEBHOOK_URL`：任意の定期巡回スクリプト `patrol_runner.py` および `discord-tabelog-patrol.timer` で使用します。
+- `INGEST_API_KEYS`、`INGEST_RATE_LIMIT_PER_MINUTE`（既定 `30`）、`INGEST_NOTIFY_CHANNEL_ID`、`INGEST_API_SKIP_BOT_IDS`：パートナー向けの OpenAI 呼び出しゼロ REST エンドポイント `POST /api/v1/ingest/restaurants` と二重保存防止で使用します。`INGEST_API_KEYS` 未設定時は既定で `503` を返します。
 
 3. パッケージをインストールします。
 
@@ -210,6 +215,17 @@ GOOGLE_SHEETS_WORKSHEET=restaurants
 
 6. Discord で `/sync_google_sheet` を入力します。
 7. Google My Maps でその Google Sheet をインポートし、`name`、`area`、または `google_maps_url` を位置情報として選択します。
+
+## パートナー店舗取り込み API
+
+`admin_app.py` は OpenAI を一切呼び出さずに構造化データを直接取り込める `POST /api/v1/ingest/restaurants` を提供します。信頼済みパートナーや自動化スクリプトから SQLite へ直接登録し、不足情報を Google Places とローカル画像キャッシュで補完できます。
+
+- **独立した Bearer Token 認証**：`.env` に `INGEST_API_KEYS`（`<パートナー名>:<シークレットトークン>` のカンマ区切り）を設定します。`/admin` のセッション cookie とは分離されており、未設定時は `503`、トークン不正時は `401` を返します。
+- **スライディングウィンドウ制限**：`INGEST_RATE_LIMIT_PER_MINUTE`（既定 `30`）でパートナーおよび送信元 IP ごとに制限し、超過時は `429` を返します。
+- **既定のサイレント登録と任意の Discord 通知**：`notify_discord` は既定 `false`（Discord へ送信しない）。`true` の場合のみ許可チャンネル（`discord_channel_id` → `INGEST_NOTIFY_CHANNEL_ID` → 許可チャンネル設定）へメンション無効の Embed を送信します。
+- **マルチキー冪等性と二重保存防止**：`tabelog_url` → `google_place_id` → 正規化 `instagram_url` → `(name, area)` の優先順で既存店舗を統合し、同一コメントの重複追記を防ぎます。`.env` に `INGEST_API_SKIP_BOT_IDS` を設定すると、`bot.py` の自動保存が API 連携済み外部 Bot の投稿をスキップします（手動の右クリック保存は引き続き利用可能です）。
+
+詳細なフィールド仕様とサンプルは [パートナー取り込み API 仕様書（繁体字中国語）](docs/PARTNER_INGEST_API.md) を参照してください。
 
 ## 管理画面
 

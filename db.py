@@ -24,7 +24,14 @@ from collections.abc import Iterator
 from typing import Iterable
 
 from hours_parser import serialize_business_hours
-from url_utils import validate_url
+from url_utils import (
+    canonicalize_tabelog_url,
+    extract_canonical_instagram_urls,
+    extract_google_place_id,
+    is_tabelog_restaurant_id_url,
+    is_valid_google_place_id,
+    validate_url,
+)
 
 
 VALID_VISIT_STATUSES = ("wishlist", "visited")
@@ -116,6 +123,7 @@ class Restaurant:
     business_hours_json: str | None = None
     tabelog_status: str = "open"
     tabelog_status_checked_at: str | None = None
+    google_place_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +228,7 @@ class RestaurantDB:
                     business_hours_json TEXT,
                     tabelog_status TEXT NOT NULL DEFAULT 'open',
                     tabelog_status_checked_at TEXT,
+                    google_place_id TEXT,
                     UNIQUE(name, tabelog_url)
                 )
                 """
@@ -241,6 +250,7 @@ class RestaurantDB:
             self._ensure_column(conn, "business_hours_json", "TEXT")
             self._ensure_column(conn, "tabelog_status", "TEXT NOT NULL DEFAULT 'open'")
             self._ensure_column(conn, "tabelog_status_checked_at", "TEXT")
+            self._ensure_column(conn, "google_place_id", "TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_restaurants_category ON restaurants(category)"
             )
@@ -450,6 +460,7 @@ class RestaurantDB:
         business_hours_json: str | None = None,
         tabelog_status: str = "open",
         tabelog_status_checked_at: str | None = None,
+        google_place_id: str | None = None,
     ) -> int:
         """新增或覆蓋同一家餐廳。
 
@@ -460,6 +471,7 @@ class RestaurantDB:
         tabelog_url = validate_url(tabelog_url)
         google_maps_url = validate_url(google_maps_url)
         image_url = validate_url(image_url, image=True)
+        resolved_place_id = _clean_place_id(google_place_id) or extract_google_place_id(google_maps_url)
         category = normalize_category(category)
         area = normalize_area(area)
         normalized_visit = normalize_visit_status(visit_status)
@@ -493,11 +505,11 @@ class RestaurantDB:
                     dinner_budget_text, dinner_budget_min, dinner_budget_max, price_updated_at,
                     business_hours_text, business_hours_updated_at,
                     visit_status, latitude, longitude, business_hours_json,
-                    tabelog_status, tabelog_status_checked_at
+                    tabelog_status, tabelog_status_checked_at, google_place_id
                 )
                 VALUES (
                     (SELECT id FROM restaurants WHERE name = ? AND COALESCE(tabelog_url, '') = COALESCE(?, '')),
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -536,7 +548,8 @@ class RestaurantDB:
                     tabelog_status_checked_at = COALESCE(
                         excluded.tabelog_status_checked_at,
                         restaurants.tabelog_status_checked_at
-                    )
+                    ),
+                    google_place_id = COALESCE(excluded.google_place_id, restaurants.google_place_id)
                 RETURNING id
                 """,
                 (
@@ -569,6 +582,7 @@ class RestaurantDB:
                     clean_hours_json,
                     normalized_tabelog_status,
                     clean_checked_at,
+                    resolved_place_id,
                 ),
             )
             restaurant_id = int(cur.fetchone()[0])
@@ -583,6 +597,373 @@ class RestaurantDB:
                     source_message_id=source_message_id,
                 )
             return restaurant_id
+
+    def find_matching_restaurant(
+        self,
+        *,
+        name: str,
+        area: str | None = None,
+        tabelog_url: str | None = None,
+        google_place_id: str | None = None,
+        google_maps_url: str | None = None,
+        instagram_urls: Iterable[str] = (),
+    ) -> Restaurant | None:
+        """Find an existing restaurant using deterministic multi-key priority matching."""
+
+        with self.session() as conn:
+            row = self._find_matching_row_conn(
+                conn,
+                name=name,
+                area=area,
+                tabelog_url=tabelog_url,
+                google_place_id=google_place_id,
+                google_maps_url=google_maps_url,
+                instagram_urls=instagram_urls,
+            )
+            if row is None:
+                return None
+            return self._row_to_restaurant(row, tags=self._tags_for_conn(conn, int(row["id"])))
+
+    def _find_matching_row_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        name: str,
+        area: str | None = None,
+        tabelog_url: str | None = None,
+        google_place_id: str | None = None,
+        google_maps_url: str | None = None,
+        instagram_urls: Iterable[str] = (),
+    ) -> sqlite3.Row | None:
+        rows = conn.execute("SELECT * FROM restaurants ORDER BY id ASC").fetchall()
+        if not rows:
+            return None
+
+        incoming_name_key = _normalize_identity_name(name)
+        incoming_canon_tabelog = canonicalize_tabelog_url(tabelog_url)
+        if incoming_canon_tabelog:
+            is_shop_id_url = is_tabelog_restaurant_id_url(incoming_canon_tabelog)
+            for row in rows:
+                if canonicalize_tabelog_url(row["tabelog_url"]) != incoming_canon_tabelog:
+                    continue
+                if is_shop_id_url or _normalize_identity_name(row["name"]) == incoming_name_key:
+                    return row
+
+        incoming_place_id = _clean_place_id(google_place_id) or extract_google_place_id(google_maps_url)
+        if incoming_place_id:
+            for row in rows:
+                existing_place_id = _clean_place_id(row["google_place_id"]) or extract_google_place_id(
+                    row["google_maps_url"]
+                )
+                if existing_place_id == incoming_place_id:
+                    return row
+
+        incoming_ig_urls: set[str] = set()
+        for url in instagram_urls:
+            incoming_ig_urls.update(extract_canonical_instagram_urls(str(url)))
+        if incoming_ig_urls:
+            comments_by_id = self._comments_for_many_conn(conn, (int(row["id"]) for row in rows))
+            for row in rows:
+                rid = int(row["id"])
+                existing_ig_urls = extract_canonical_instagram_urls(row["comments"])
+                for comment_item in comments_by_id.get(rid, ()):
+                    existing_ig_urls.update(extract_canonical_instagram_urls(comment_item.comment))
+                if incoming_ig_urls & existing_ig_urls:
+                    return row
+
+        incoming_area_key = _normalize_identity_area(area)
+        if incoming_name_key:
+            for row in rows:
+                existing_canon_tabelog = canonicalize_tabelog_url(row["tabelog_url"])
+                if incoming_canon_tabelog and existing_canon_tabelog:
+                    continue
+                if _normalize_identity_name(row["name"]) != incoming_name_key:
+                    continue
+                if _normalize_identity_area(row["area"]) == incoming_area_key:
+                    return row
+        return None
+
+    def upsert_restaurant_idempotent(
+        self,
+        *,
+        name: str,
+        category: str,
+        area: str | None,
+        tabelog_url: str | None,
+        google_maps_url: str | None,
+        comments: str,
+        keywords: Iterable[str],
+        source_channel_id: int,
+        source_message_id: int | None,
+        created_by: str,
+        recommended_by: str | None = None,
+        image_url: str | None = None,
+        lunch_budget_text: str | None = None,
+        lunch_budget_min: int | None = None,
+        lunch_budget_max: int | None = None,
+        dinner_budget_text: str | None = None,
+        dinner_budget_min: int | None = None,
+        dinner_budget_max: int | None = None,
+        price_updated_at: str | None = None,
+        business_hours_text: str | None = None,
+        business_hours_updated_at: str | None = None,
+        visit_status: str = "wishlist",
+        latitude: float | None = None,
+        longitude: float | None = None,
+        business_hours_json: str | None = None,
+        tabelog_status: str = "open",
+        tabelog_status_checked_at: str | None = None,
+        google_place_id: str | None = None,
+        instagram_urls: Iterable[str] = (),
+    ) -> tuple[int, str, Restaurant]:
+        """Atomically insert or idempotently merge a restaurant without duplicating rows or comments."""
+
+        clean_name = name.strip()
+        validated_tabelog = validate_url(tabelog_url)
+        canonical_tabelog = canonicalize_tabelog_url(validated_tabelog) or validated_tabelog
+        validated_maps = validate_url(google_maps_url)
+        validated_image = validate_url(image_url, image=True)
+        resolved_place_id = _clean_place_id(google_place_id) or extract_google_place_id(validated_maps)
+        normalized_category = normalize_category(category)
+        normalized_area = normalize_station_area(area)
+        normalized_visit = normalize_visit_status(visit_status)
+        normalized_tabelog_status = normalize_tabelog_status(tabelog_status)
+        lat, lng = _normalize_coordinates(latitude, longitude)
+        clean_hours_text = (
+            business_hours_text.strip()
+            if business_hours_text and business_hours_text.strip()
+            else None
+        )
+        clean_hours_json = (
+            business_hours_json.strip()
+            if isinstance(business_hours_json, str) and business_hours_json.strip()
+            else None
+        )
+        if clean_hours_json is None and clean_hours_text is not None:
+            clean_hours_json = serialize_business_hours(clean_hours_text)
+        clean_checked_at = (
+            tabelog_status_checked_at.strip()
+            if isinstance(tabelog_status_checked_at, str) and tabelog_status_checked_at.strip()
+            else None
+        )
+        clean_recommended_by = (
+            recommended_by.strip() if recommended_by and recommended_by.strip() else None
+        )
+        clean_comments = _remove_basic_info_placeholder((comments or "").strip())
+        incoming_ig_urls = extract_canonical_instagram_urls(clean_comments)
+        for url in instagram_urls:
+            incoming_ig_urls.update(extract_canonical_instagram_urls(str(url)))
+        clean_keywords = clean_keyword_list(
+            keywords,
+            name=clean_name,
+            category=normalized_category,
+            area=normalized_area,
+        )
+
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_row = self._find_matching_row_conn(
+                conn,
+                name=clean_name,
+                area=normalized_area,
+                tabelog_url=canonical_tabelog,
+                google_place_id=resolved_place_id,
+                google_maps_url=validated_maps,
+                instagram_urls=incoming_ig_urls,
+            )
+
+            if existing_row is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO restaurants (
+                        name, category, area, tabelog_url, google_maps_url, image_url, comments,
+                        keywords_json, source_channel_id, source_message_id, created_by, recommended_by,
+                        lunch_budget_text, lunch_budget_min, lunch_budget_max,
+                        dinner_budget_text, dinner_budget_min, dinner_budget_max, price_updated_at,
+                        business_hours_text, business_hours_updated_at,
+                        visit_status, latitude, longitude, business_hours_json,
+                        tabelog_status, tabelog_status_checked_at, google_place_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_name,
+                        normalized_category,
+                        normalized_area,
+                        canonical_tabelog,
+                        validated_maps,
+                        validated_image,
+                        clean_comments,
+                        json.dumps(clean_keywords, ensure_ascii=False),
+                        source_channel_id,
+                        source_message_id,
+                        created_by,
+                        clean_recommended_by,
+                        lunch_budget_text.strip() if lunch_budget_text and lunch_budget_text.strip() else None,
+                        lunch_budget_min,
+                        lunch_budget_max,
+                        dinner_budget_text.strip() if dinner_budget_text and dinner_budget_text.strip() else None,
+                        dinner_budget_min,
+                        dinner_budget_max,
+                        price_updated_at,
+                        clean_hours_text,
+                        business_hours_updated_at,
+                        normalized_visit,
+                        lat,
+                        lng,
+                        clean_hours_json,
+                        normalized_tabelog_status,
+                        clean_checked_at,
+                        resolved_place_id,
+                    ),
+                )
+                new_id = int(cur.lastrowid)
+                self._set_tags(conn, new_id, clean_keywords)
+                if clean_comments:
+                    self._append_comment_row(
+                        conn,
+                        restaurant_id=new_id,
+                        comment=clean_comments,
+                        created_by=clean_recommended_by or created_by,
+                        source_message_id=source_message_id,
+                    )
+                fresh_row = conn.execute("SELECT * FROM restaurants WHERE id = ?", (new_id,)).fetchone()
+                fresh = self._row_to_restaurant(fresh_row, tags=self._tags_for_conn(conn, new_id))
+                conn.execute("COMMIT")
+                return new_id, "created", fresh
+
+            rid = int(existing_row["id"])
+            existing_tags = self._tags_for_conn(conn, rid)
+            existing = self._row_to_restaurant(existing_row, tags=existing_tags)
+            existing_comment_rows = self._comments_for_many_conn(conn, [rid]).get(rid, [])
+
+            updates: dict[str, object] = {}
+
+            if not existing.area and normalized_area:
+                updates["area"] = normalized_area
+            if existing.category == "未分類" and normalized_category != "未分類":
+                updates["category"] = normalized_category
+            if not existing.tabelog_url and canonical_tabelog:
+                updates["tabelog_url"] = canonical_tabelog
+            existing_place_id = existing.google_place_id or extract_google_place_id(existing.google_maps_url)
+            if not existing.google_place_id and resolved_place_id:
+                updates["google_place_id"] = resolved_place_id
+            elif not existing.google_place_id and existing_place_id:
+                updates["google_place_id"] = existing_place_id
+            if validated_maps and _should_upgrade_google_maps_url(existing.google_maps_url, validated_maps):
+                updates["google_maps_url"] = validated_maps
+            if (existing.latitude is None or existing.longitude is None) and lat is not None and lng is not None:
+                updates["latitude"] = lat
+                updates["longitude"] = lng
+            if not existing.business_hours_text and clean_hours_text:
+                updates["business_hours_text"] = clean_hours_text
+                if business_hours_updated_at:
+                    updates["business_hours_updated_at"] = business_hours_updated_at
+                if clean_hours_json is not None:
+                    updates["business_hours_json"] = clean_hours_json
+            elif not existing.business_hours_json and clean_hours_json:
+                updates["business_hours_json"] = clean_hours_json
+            if not existing.lunch_budget_text and lunch_budget_text and lunch_budget_text.strip():
+                updates["lunch_budget_text"] = lunch_budget_text.strip()
+                updates["lunch_budget_min"] = lunch_budget_min
+                updates["lunch_budget_max"] = lunch_budget_max
+                if price_updated_at and not existing.price_updated_at:
+                    updates["price_updated_at"] = price_updated_at
+            if not existing.dinner_budget_text and dinner_budget_text and dinner_budget_text.strip():
+                updates["dinner_budget_text"] = dinner_budget_text.strip()
+                updates["dinner_budget_min"] = dinner_budget_min
+                updates["dinner_budget_max"] = dinner_budget_max
+                if price_updated_at and not existing.price_updated_at:
+                    updates["price_updated_at"] = price_updated_at
+            if (
+                not existing.image_url
+                or (
+                    not existing.image_url.startswith("/uploads/restaurants/")
+                    and validated_image
+                    and validated_image.startswith("/uploads/restaurants/")
+                )
+            ) and validated_image:
+                if validated_image != existing.image_url:
+                    updates["image_url"] = validated_image
+            if existing.visit_status != "visited" and normalized_visit == "visited":
+                updates["visit_status"] = "visited"
+            if not existing.recommended_by and clean_recommended_by:
+                updates["recommended_by"] = clean_recommended_by
+            if normalized_tabelog_status != "open" and existing.tabelog_status == "open":
+                updates["tabelog_status"] = normalized_tabelog_status
+                if clean_checked_at:
+                    updates["tabelog_status_checked_at"] = clean_checked_at
+
+            effective_category = str(updates.get("category", existing.category))
+            effective_area = updates.get("area", existing.area)
+            explicit_incoming_tags = clean_keyword_list(keywords)
+            merged_tags = clean_keyword_list(
+                [*existing.keywords, *existing.tags, *explicit_incoming_tags],
+                name=existing.name,
+                category=effective_category,
+                area=str(effective_area) if effective_area else None,
+            )
+            existing_tag_keys = {normalize_search_text(t) for t in existing.tags}
+            merged_tag_keys = {normalize_search_text(t) for t in merged_tags}
+            tags_changed = bool(merged_tag_keys - existing_tag_keys)
+            if tags_changed:
+                updates["keywords_json"] = json.dumps(merged_tags, ensure_ascii=False)
+
+            should_append_comment = False
+            if clean_comments:
+                existing_ig_urls = extract_canonical_instagram_urls(existing.comments)
+                for item in existing_comment_rows:
+                    existing_ig_urls.update(extract_canonical_instagram_urls(item.comment))
+                if incoming_ig_urls:
+                    should_append_comment = not bool(incoming_ig_urls & existing_ig_urls)
+                else:
+                    should_append_comment = not _comment_already_recorded(
+                        clean_comments,
+                        existing.comments,
+                        existing_comment_rows,
+                    )
+
+            if should_append_comment:
+                comment_author = clean_recommended_by or created_by
+                base_comments = _remove_basic_info_placeholder((existing.comments or "").strip())
+                if base_comments:
+                    section = f"追加評論（{comment_author}）：\n{clean_comments}"
+                    updates["comments"] = f"{base_comments}\n\n{section}"
+                else:
+                    updates["comments"] = clean_comments
+
+            if not updates and not should_append_comment and not tags_changed:
+                conn.execute("COMMIT")
+                return rid, "unchanged", existing
+
+            if updates:
+                set_clause = ", ".join(f"{col} = ?" for col in updates)
+                conn.execute(
+                    f"UPDATE restaurants SET {set_clause} WHERE id = ?",
+                    [*updates.values(), rid],
+                )
+            if tags_changed:
+                self._set_tags(conn, rid, merged_tags)
+            if should_append_comment:
+                self._append_comment_row(
+                    conn,
+                    restaurant_id=rid,
+                    comment=clean_comments,
+                    created_by=clean_recommended_by or created_by,
+                    source_message_id=source_message_id,
+                )
+
+            fresh_row = conn.execute("SELECT * FROM restaurants WHERE id = ?", (rid,)).fetchone()
+            fresh = self._row_to_restaurant(fresh_row, tags=self._tags_for_conn(conn, rid))
+            conn.execute("COMMIT")
+            return rid, "updated", fresh
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def search(
         self,
@@ -1579,6 +1960,7 @@ class RestaurantDB:
             business_hours_json=row["business_hours_json"],
             tabelog_status=normalize_tabelog_status(row["tabelog_status"]),
             tabelog_status_checked_at=row["tabelog_status_checked_at"],
+            google_place_id=row["google_place_id"] if "google_place_id" in row.keys() else None,
         )
 
     @staticmethod
@@ -1762,6 +2144,93 @@ def normalize_search_text(text: str) -> str:
 
     normalized = unicodedata.normalize("NFKC", text).casefold()
     return "".join(katakana_to_hiragana(char) for char in normalized)
+
+
+def _clean_place_id(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if is_valid_google_place_id(cleaned) else None
+
+
+def _normalize_identity_name(name: str | None) -> str:
+    return re.sub(r"\s+", "", normalize_search_text(str(name or "")))
+
+
+def _normalize_identity_area(area: str | None) -> str:
+    canonical = normalize_station_area(area)
+    return re.sub(r"\s+", "", normalize_search_text(canonical or ""))
+
+
+def _normalize_comment_for_dedup(text: str | None) -> str:
+    cleaned = _remove_basic_info_placeholder(str(text or "").strip())
+    return re.sub(r"\s+", " ", normalize_search_text(cleaned)).strip()
+
+
+def _comment_already_recorded(
+    incoming_comment: str,
+    existing_legacy_comments: str,
+    existing_rows: list[RestaurantComment],
+) -> bool:
+    incoming_key = _normalize_comment_for_dedup(incoming_comment)
+    if not incoming_key:
+        return True
+    for item in existing_rows:
+        if _normalize_comment_for_dedup(item.comment) == incoming_key:
+            return True
+    if _normalize_comment_for_dedup(existing_legacy_comments) == incoming_key:
+        return True
+    for block in re.split(r"\n{2,}", existing_legacy_comments or ""):
+        stripped = re.sub(r"^追加評論（[^\r\n]*）：\s*", "", block.strip())
+        if _normalize_comment_for_dedup(stripped) == incoming_key:
+            return True
+    return False
+
+
+def _is_rich_google_maps_url(url: str | None) -> bool:
+    if not url:
+        return False
+    lowered = url.lower()
+    return bool(
+        extract_google_place_id(url)
+        or "cid=" in lowered
+        or "!3d" in lowered
+        or "/maps/place/" in lowered
+    )
+
+
+def _should_upgrade_google_maps_url(existing: str | None, incoming: str) -> bool:
+    if not existing or not existing.strip():
+        return True
+    if existing.strip() == incoming.strip():
+        return False
+    return not _is_rich_google_maps_url(existing) and _is_rich_google_maps_url(incoming)
+
+
+STATION_WALK_SUFFIX_RE = re.compile(
+    r"(?:[（(][^）)]*徒歩[^）)]*[）)])?"
+    r"(?:[東西南北中央改札]*口)?"
+    r"(?:から|より)?"
+    r"(?:徒歩|歩)\s*\d+(?:\s*[-~～〜]\s*\d+)?\s*分(?:程度|ほど)?$"
+)
+
+
+def normalize_station_area(area: str | None) -> str | None:
+    """Normalize station/walking-minute strings like '五反田駅徒歩4分' -> '五反田'."""
+
+    if not area:
+        return None
+    text = unicodedata.normalize("NFKC", str(area)).strip()
+    if not text:
+        return None
+    compact = re.sub(r"\s+", "", text)
+    compact = STATION_WALK_SUFFIX_RE.sub("", compact).strip()
+    compact = re.sub(r"[（(][^）)]*徒歩[^）)]*[）)]", "", compact).strip()
+    compact = re.sub(r"(?:[東西南北中央改札]+口)$", "", compact).strip()
+    compact = re.sub(r"^JR(?=[\u3040-\u30ff\u4e00-\u9fff])", "", compact, flags=re.I).strip()
+    if compact.endswith("駅") and compact != "東京駅" and len(compact) > 1:
+        compact = compact[:-1]
+    return normalize_area(compact or text)
 
 
 def normalize_area(area: str | None) -> str | None:
