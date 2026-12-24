@@ -224,6 +224,7 @@ GOOGLE_SHEETS_WORKSHEET=restaurants
 - **滑動視窗限流**：由 `INGEST_RATE_LIMIT_PER_MINUTE`（預設 `30`）依合作夥伴與來源 IP 限流，超額回傳 `429`。
 - **預設靜默入庫與可選 Discord 通知**：`notify_discord` 預設為 `false`（不發 Discord 訊息）；設為 `true` 時以無提及 Embed 發送到允許的頻道（`discord_channel_id` → `INGEST_NOTIFY_CHANNEL_ID` → 允許頻道名單）。
 - **多鍵冪等與防重複寫入**：依 `tabelog_url` → `google_place_id` → 正規化 `instagram_url` → `(name, area)` 收斂同一店家、不重複追加評論，並可在 `.env` 設定 `INGEST_API_SKIP_BOT_IDS` 讓 `bot.py` 自動保存跳過已改走 API 的外部機器人（右鍵「保存餐廳資訊」仍可使用）。
+- **OpenAPI 3.1 規格與互動文件**：提供僅收錄合作夥伴寫入端點的公開規格 `https://discord-bottaberogudb.org/api/v1/openapi.json`、Swagger UI 互動文件 `https://discord-bottaberogudb.org/api/v1/docs`，以及版本庫內建規格檔 [`docs/openapi.partner-ingest.json`](docs/openapi.partner-ingest.json)（不含任何 `/admin` 或管理路由；全站 `/docs`、`/redoc`、`/openapi.json` 仍維持停用）。
 
 完整欄位規格、冪等規則與 `curl`／Python／Node 範例請參閱 [合作夥伴餐廳寫入 API 規格書](docs/PARTNER_INGEST_API.md)。
 
@@ -246,7 +247,7 @@ GOOGLE_SHEETS_WORKSHEET=restaurants
 
 正式環境請設定固定且保密的 `SESSION_SECRET`，例如執行 `python -c "import secrets; print(secrets.token_hex(32))"` 產生。未設定時會警告並為每個程序產生暫時金鑰，重啟後登入失效；多個 worker 必須共用同一個金鑰。登出會立即清除瀏覽器 cookie；輪替 `SESSION_SECRET` 或 `ADMIN_PASSWORD` 會使所有先前簽發的 session cookie 失效。
 
-登入失敗達 5 次會鎖定該 IP 15 分鐘；成功登入會清除該 IP 的失敗紀錄。只有來自本機反向代理的 `X-Forwarded-For` 才會用最後一個位址判定 IP。失敗紀錄保存在各程序記憶體；目前的單一 worker 部署適用，多 worker 部署應另設共用限流。API 文件路由 `/docs`、`/redoc`、`/openapi.json` 已停用。公開 API 不回傳 Discord 來源頻道、來源訊息或建立者欄位；推薦者仍公開顯示。
+登入失敗達 5 次會鎖定該 IP 15 分鐘；成功登入會清除該 IP 的失敗紀錄。只有來自本機反向代理的 `X-Forwarded-For` 才會用最後一個位址判定 IP。失敗紀錄保存在各程序記憶體；目前的單一 worker 部署適用，多 worker 部署應另設共用限流。全站預設 API 文件路由 `/docs`、`/redoc`、`/openapi.json` 已停用（僅另外對外提供專屬於合作夥伴寫入端點的 `/api/v1/openapi.json` 與 `/api/v1/docs`，不包含任何管理路由）。公開 API 不回傳 Discord 來源頻道、來源訊息或建立者欄位；推薦者仍公開顯示。
 
 可以做的事：
 

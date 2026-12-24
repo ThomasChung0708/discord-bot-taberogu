@@ -202,7 +202,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 | `PATROL_DELAY_SECONDS=1.5` | 定時巡檢兩筆請求之間的間隔秒數（預設 `1.5`），維持低頻友善存取。 |
 | `PATROL_NOTIFY_CHANNEL_ID` | 選用；指定 Discord 頻道 ID 接收異常狀態巡檢摘要（閉店／搬遷／暫停刊登）。 |
 | `PATROL_DISCORD_WEBHOOK_URL` | 選用；以 Discord webhook URL 接收巡檢異常通知（視為密鑰保存於 `.env`，不可外流）。 |
-| `INGEST_API_KEYS` | 選用；啟用合作夥伴寫入端點 `POST /api/v1/ingest/restaurants`（格式 `<partner_name>:<secret_token>`，多組以逗號分隔）。未設定時端點回傳 `503`；外部一律經由 Caddy HTTPS 呼叫 `https://discord-bottaberogudb.org/api/v1/ingest/restaurants`，不要對外開放 `:8000`。 |
+| `INGEST_API_KEYS` | 選用；啟用合作夥伴寫入端點 `POST /api/v1/ingest/restaurants`（格式 `<partner_name>:<secret_token>`，多組以逗號分隔）。未設定時端點回傳 `503`；外部一律經由 Caddy HTTPS 呼叫 `https://discord-bottaberogudb.org/api/v1/ingest/restaurants`，不要對外開放 `:8000`。公開 OpenAPI 3.1 規格位於 `https://discord-bottaberogudb.org/api/v1/openapi.json`（互動 Swagger UI：`https://discord-bottaberogudb.org/api/v1/docs`，版本庫規格檔：`docs/openapi.partner-ingest.json`）。 |
 | `INGEST_RATE_LIMIT_PER_MINUTE` | 選用；`POST /api/v1/ingest/restaurants` 每分鐘單一合作夥伴／來源 IP 的上限（預設 `30`），超過回傳 `429`。 |
 | `INGEST_NOTIFY_CHANNEL_ID` | 選用；當合作夥伴送出 `notify_discord: true` 且未指定 `discord_channel_id` 時的預設 Discord 通知頻道 ID。 |
 | `INGEST_API_SKIP_BOT_IDS` | 選用；已改由 `POST /api/v1/ingest/restaurants` 寫入的外部 Discord Bot 使用者 ID（逗號分隔），讓 `bot.py` 自動保存跳過該 Bot 訊息以避免重複入庫。 |
@@ -378,6 +378,8 @@ dig +short A discord-bottaberogudb.org
 curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/
 curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/admin
 curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/map
+curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/api/v1/openapi.json
+curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/api/v1/docs
 curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/static/css/tokens.css
 curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' https://discord-bottaberogudb.org/static/js/public.js
 ```

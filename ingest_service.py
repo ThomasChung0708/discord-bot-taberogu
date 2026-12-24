@@ -17,11 +17,11 @@ import math
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from db import (
     Restaurant,
@@ -45,6 +45,7 @@ from url_utils import (
 )
 
 
+DEFAULT_PUBLIC_BASE_URL = "https://discord-bottaberogudb.org"
 DEFAULT_INGEST_RATE_LIMIT_PER_MINUTE = 30
 INGEST_RATE_WINDOW_SECONDS = 60.0
 DISCORD_API_BASE_URL = "https://discord.com/api/v10"
@@ -240,31 +241,175 @@ def _parse_discord_channel_id(value: object) -> str | None:
 class PartnerIngestPayload(BaseModel):
     """Validated HTTP boundary payload for POST /api/v1/ingest/restaurants."""
 
-    name: str = Field(min_length=1, max_length=200)
-    area: str | None = None
-    nearest_station: str | None = None
-    station: str | None = None
-    category: str | None = None
-    visit_status: str | None = None
-    visited_at: str | None = None
-    dish: str | None = None
-    price_jpy: int | str | None = None
-    comment: str | None = None
-    instagram_url: str | None = None
-    tabelog_url: str | None = None
-    google_place_id: str | None = None
-    google_maps_url: str | None = None
-    latitude: float | None = None
-    longitude: float | None = None
-    lunch_budget_text: str | None = None
-    dinner_budget_text: str | None = None
-    business_hours_text: str | None = None
-    image_url: str | None = None
-    tags: list[str] = Field(default_factory=list)
-    keywords: list[str] = Field(default_factory=list)
-    recommended_by: str | None = None
-    notify_discord: bool = False
-    discord_channel_id: int | str | None = None
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "name": "平太周 味庵",
+                    "area": "五反田駅徒歩4分",
+                    "category": "拉麵",
+                    "visited_at": "2026-10-01",
+                    "dish": "こってり 特別套餐",
+                    "price_jpy": 1630,
+                    "comment": "背脂爆量但意外順口，蒜味超香。",
+                    "instagram_url": "https://www.instagram.com/p/DhAcncwjz4M/",
+                    "google_place_id": "ChIJU_vi2Wv1GGARCLKhgOQhHkM",
+                    "image_url": "https://storage.googleapis.com/ramening-media-prod/heitaishu.jpg",
+                    "tags": ["背脂", "濃厚"],
+                    "notify_discord": False,
+                }
+            ]
+        }
+    )
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="餐廳名稱（必填，去除前後空白後不可為空，最長 200 字元）。",
+        examples=["平太周 味庵"],
+    )
+    area: str | None = Field(
+        default=None,
+        max_length=200,
+        description="地區或車站描述；支援車站與步行時間正規化（如「五反田駅徒歩4分」→「五反田」）。",
+        examples=["五反田駅徒歩4分"],
+    )
+    nearest_station: str | None = Field(
+        default=None,
+        max_length=200,
+        description="最近車站（當 area 省略時作為備援地區並套用相同正規化）。",
+        examples=["池尻大橋駅徒歩5分"],
+    )
+    station: str | None = Field(
+        default=None,
+        max_length=200,
+        description="車站別名（當 area 與 nearest_station 皆省略時使用）。",
+        examples=["五反田"],
+    )
+    category: str | None = Field(
+        default=None,
+        max_length=200,
+        description="料理分類（省略時預設為「未分類」，會正規化為站內標準分類，例如「拉麵」→「ラーメン」）。",
+        examples=["拉麵"],
+    )
+    visit_status: Literal["wishlist", "visited"] | None = Field(
+        default=None,
+        description="探店狀態：wishlist（想去）或 visited（已吃過）。省略時若有 visited_at 則為 visited，否則為 wishlist。",
+        examples=["visited"],
+    )
+    visited_at: str | None = Field(
+        default=None,
+        description="造訪日期，支援 YYYY-MM-DD、YYYY.MM.DD、YYYY/MM/DD，正規化為 YYYY-MM-DD。",
+        examples=["2026-10-01"],
+    )
+    dish: str | None = Field(
+        default=None,
+        max_length=200,
+        description="點餐品項；若 comment 未包含相同文字，會自動整理進結構化評論。",
+        examples=["こってり 特別套餐"],
+    )
+    price_jpy: int | str | None = Field(
+        default=None,
+        description="消費日圓金額（0 到 1,000,000），可傳整數或金額字串（如 1630 或 \"¥1630\"）。",
+        examples=[1630, "¥1630"],
+    )
+    comment: str | None = Field(
+        default=None,
+        max_length=4000,
+        description="實吃心得或備註（最長 4000 字元）。",
+        examples=["背脂爆量但意外順口，蒜味超香。"],
+    )
+    instagram_url: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="HTTPS Instagram 貼文、Reels 或 TV 網址，正規化後作為多鍵去重依據之一。",
+        examples=["https://www.instagram.com/p/DhAcncwjz4M/"],
+    )
+    tabelog_url: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="HTTPS 食べログ餐廳頁網址（最高優先級去重鍵，自動移除 query 與行動版網域）。",
+        examples=["https://tabelog.com/tokyo/A1316/A131603/13000001/"],
+    )
+    google_place_id: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Google Place ID（如 ChIJ...），用於精準去重與 Google Places 資訊補齊。",
+        examples=["ChIJU_vi2Wv1GGARCLKhgOQhHkM"],
+    )
+    google_maps_url: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="HTTPS Google Maps 連結；若內含座標或 place_id 會自動解析。",
+        examples=[
+            "https://www.google.com/maps/search/?api=1&query=%E5%B9%B3%E5%A4%AA%E5%91%A8&query_place_id=ChIJU_vi2Wv1GGARCLKhgOQhHkM"
+        ],
+    )
+    latitude: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="WGS84 緯度（-90 到 90），必須與 longitude 同時提供；明填值優先於 Places 補齊。",
+        examples=[35.626412],
+    )
+    longitude: float | None = Field(
+        default=None,
+        ge=-180.0,
+        le=180.0,
+        description="WGS84 經度（-180 到 180），必須與 latitude 同時提供；明填值優先於 Places 補齊。",
+        examples=[139.723411],
+    )
+    lunch_budget_text: str | None = Field(
+        default=None,
+        max_length=120,
+        description="午餐預算文字（自動解析最小與最大金額區間）。",
+        examples=["￥1,000～￥1,999"],
+    )
+    dinner_budget_text: str | None = Field(
+        default=None,
+        max_length=120,
+        description="晚餐預算文字（自動解析最小與最大金額區間）。",
+        examples=["￥1,000～￥1,999"],
+    )
+    business_hours_text: str | None = Field(
+        default=None,
+        max_length=800,
+        description="營業時間文字，會解析為結構化時段供「現在營業中／週日有開」篩選。",
+        examples=["11:00 - 21:00"],
+    )
+    image_url: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="HTTPS 圖片網址；系統僅從受信任白名單網域下載快取（5 MB 上限），失敗時記於 warnings 而不中斷寫入。",
+        examples=["https://storage.googleapis.com/ramening-media-prod/heitaishu.jpg"],
+    )
+    tags: list[str] = Field(
+        default_factory=list,
+        description="標籤陣列（更新時會與既有標籤合併去重）。",
+        examples=[["背脂", "濃厚"]],
+    )
+    keywords: list[str] = Field(
+        default_factory=list,
+        description="額外搜尋關鍵字（與 tags 合併儲存）。",
+        examples=[["五反田拉麵", "豚骨"]],
+    )
+    recommended_by: str | None = Field(
+        default=None,
+        max_length=200,
+        description="推薦者顯示名稱；省略時自動填入 Bearer Token 對應的合作夥伴名稱。",
+        examples=["奶辰吃拉麵"],
+    )
+    notify_discord: bool = Field(
+        default=False,
+        description="是否在新增或更新時發送無提及 Discord Embed 通知；預設 false（靜默寫入）。",
+        examples=[False],
+    )
+    discord_channel_id: int | str | None = Field(
+        default=None,
+        description="目標 Discord 頻道 ID（僅 notify_discord=true 時有效，須位於伺服器允許名單內，否則回傳 403）。",
+        examples=["123456789012345678"],
+    )
 
     @field_validator("name")
     @classmethod
@@ -296,9 +441,9 @@ class PartnerIngestPayload(BaseModel):
     def validate_comment(cls, value: str | None) -> str | None:
         return _clean_optional_str(value, max_length=4000, field_name="comment")
 
-    @field_validator("visit_status")
+    @field_validator("visit_status", mode="before")
     @classmethod
-    def validate_visit_status(cls, value: str | None) -> str | None:
+    def validate_visit_status(cls, value: object) -> str | None:
         cleaned = _clean_optional_str(value, max_length=32, field_name="visit_status")
         if cleaned is None:
             return None
@@ -420,6 +565,132 @@ class PartnerIngestPayload(BaseModel):
 
     def resolved_tags(self) -> list[str]:
         return [*self.tags, *self.keywords]
+
+
+class PublicRestaurantComment(BaseModel):
+    """Public comment item returned inside PublicRestaurantSummary."""
+
+    id: int = Field(..., description="評論列主鍵 ID。", examples=[101])
+    restaurant_id: int = Field(..., description="所屬餐廳 ID。", examples=[65])
+    comment: str = Field(..., description="評論內容。", examples=["造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。"])
+    created_at: str = Field(..., description="評論建立時間（UTC ISO 字串或資料庫時間戳）。", examples=["2026-10-01 12:00:00"])
+
+
+class PublicRestaurantSummary(BaseModel):
+    """Public restaurant projection returned by PartnerIngestResponse (internal Discord fields omitted)."""
+
+    id: int = Field(..., description="餐廳 ID。", examples=[65])
+    name: str = Field(..., description="餐廳名稱。", examples=["平太周 味庵"])
+    category: str = Field(..., description="正規化後的料理分類。", examples=["ラーメン"])
+    area: str | None = Field(default=None, description="正規化後的地區或車站名稱。", examples=["五反田"])
+    tabelog_url: str | None = Field(default=None, description="正規化後的食べログ網址。", examples=["https://tabelog.com/tokyo/A1316/A131603/13000001/"])
+    google_maps_url: str | None = Field(default=None, description="Google Maps 連結。", examples=["https://www.google.com/maps/search/?api=1&query=%E5%B9%B3%E5%A4%AA%E5%91%A8&query_place_id=ChIJU_vi2Wv1GGARCLKhgOQhHkM"])
+    image_url: str | None = Field(default=None, description="本機快取圖片路徑或外部安全圖片網址。", examples=["/uploads/restaurants/restaurant-65.jpg"])
+    comments: str = Field(default="", description="公開顯示用的彙整評論文字。", examples=["造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。\nInstagram: https://www.instagram.com/p/DhAcncwjz4M/"])
+    keywords: list[str] = Field(default_factory=list, description="搜尋關鍵字列表。", examples=[["背脂", "濃厚"]])
+    tags: list[str] = Field(default_factory=list, description="標籤列表。", examples=[["背脂", "濃厚"]])
+    comment_items: list[PublicRestaurantComment] = Field(default_factory=list, description="公開評論明細列。")
+    recommended_by: str | None = Field(default=None, description="推薦者或合作夥伴名稱。", examples=["奶辰吃拉麵"])
+    created_at: str = Field(..., description="建立時間戳。", examples=["2026-10-01 12:00:00"])
+    lunch_budget_text: str | None = Field(default=None, description="午餐預算文字。", examples=["￥1,000～￥1,999"])
+    lunch_budget_min: int | None = Field(default=None, description="午餐預算下限（日圓）。", examples=[1000])
+    lunch_budget_max: int | None = Field(default=None, description="午餐預算上限（日圓）。", examples=[1999])
+    dinner_budget_text: str | None = Field(default=None, description="晚餐預算文字。", examples=["￥1,000～￥1,999"])
+    dinner_budget_min: int | None = Field(default=None, description="晚餐預算下限（日圓）。", examples=[1000])
+    dinner_budget_max: int | None = Field(default=None, description="晚餐預算上限（日圓）。", examples=[1999])
+    price_updated_at: str | None = Field(default=None, description="價格最後更新時間。", examples=["2026-10-01T12:00:00+00:00"])
+    business_hours_text: str | None = Field(default=None, description="營業時間原文。", examples=["11:00 - 21:00"])
+    business_hours_updated_at: str | None = Field(default=None, description="營業時間最後更新時間。", examples=["2026-10-01T12:00:00+00:00"])
+    visit_status: Literal["wishlist", "visited"] = Field(..., description="探店狀態。", examples=["visited"])
+    latitude: float | None = Field(default=None, description="WGS84 緯度。", examples=[35.626412])
+    longitude: float | None = Field(default=None, description="WGS84 經度。", examples=[139.723411])
+    business_hours_json: str | None = Field(default=None, description="結構化營業時間 JSON 字串。", examples=[None])
+    tabelog_status: Literal["open", "closed", "relocated", "paused", "unknown"] = Field(default="open", description="營業狀態。", examples=["open"])
+    tabelog_status_checked_at: str | None = Field(default=None, description="狀態最後巡檢時間。", examples=[None])
+    is_open_now: bool | None = Field(default=None, description="依 Asia/Tokyo 目前時間判斷是否營業中（無法解析時為 null）。", examples=[True])
+    is_open_sunday: bool | None = Field(default=None, description="週日是否營業（無法解析時為 null）。", examples=[True])
+
+
+class PartnerIngestResponse(BaseModel):
+    """Response body returned by POST /api/v1/ingest/restaurants on HTTP 201 and HTTP 200."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "ok": True,
+                    "action": "created",
+                    "restaurant_id": 65,
+                    "detail_url": "https://discord-bottaberogudb.org/?shop=65",
+                    "map_url": "https://discord-bottaberogudb.org/map?shop=65",
+                    "discord_notified": False,
+                    "warnings": [],
+                    "restaurant": {
+                        "id": 65,
+                        "name": "平太周 味庵",
+                        "category": "ラーメン",
+                        "area": "五反田",
+                        "tabelog_url": None,
+                        "google_maps_url": "https://www.google.com/maps/search/?api=1&query=%E5%B9%B3%E5%A4%AA%E5%91%A8&query_place_id=ChIJU_vi2Wv1GGARCLKhgOQhHkM",
+                        "image_url": "/uploads/restaurants/restaurant-65.jpg",
+                        "comments": "造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。\nInstagram: https://www.instagram.com/p/DhAcncwjz4M/",
+                        "keywords": ["背脂", "濃厚"],
+                        "tags": ["背脂", "濃厚"],
+                        "comment_items": [
+                            {
+                                "id": 101,
+                                "restaurant_id": 65,
+                                "comment": "造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。\nInstagram: https://www.instagram.com/p/DhAcncwjz4M/",
+                                "created_at": "2026-10-01 12:00:00",
+                            }
+                        ],
+                        "recommended_by": "奶辰吃拉麵",
+                        "created_at": "2026-10-01 12:00:00",
+                        "lunch_budget_text": None,
+                        "lunch_budget_min": None,
+                        "lunch_budget_max": None,
+                        "dinner_budget_text": "￥1,000～￥1,999",
+                        "dinner_budget_min": 1000,
+                        "dinner_budget_max": 1999,
+                        "price_updated_at": "2026-10-01T12:00:00+00:00",
+                        "business_hours_text": "11:00 - 21:00",
+                        "business_hours_updated_at": "2026-10-01T12:00:00+00:00",
+                        "visit_status": "visited",
+                        "latitude": 35.626412,
+                        "longitude": 139.723411,
+                        "business_hours_json": None,
+                        "tabelog_status": "open",
+                        "tabelog_status_checked_at": None,
+                        "is_open_now": True,
+                        "is_open_sunday": True,
+                    },
+                }
+            ]
+        }
+    )
+
+    ok: bool = Field(..., description="寫入或冪等收斂是否成功。", examples=[True])
+    action: Literal["created", "updated", "unchanged"] = Field(
+        ...,
+        description="收斂動作：created（新建立，HTTP 201）、updated（補齊欄位或追加新評論，HTTP 200）、unchanged（重複送出且無異動，HTTP 200）。",
+        examples=["created"],
+    )
+    restaurant_id: int = Field(..., description="資料庫中的餐廳主鍵 ID。", examples=[65])
+    detail_url: str = Field(..., description="公開餐廳詳情頁深連結。", examples=["https://discord-bottaberogudb.org/?shop=65"])
+    map_url: str = Field(..., description="公開互動地圖定位深連結。", examples=["https://discord-bottaberogudb.org/map?shop=65"])
+    discord_notified: bool = Field(..., description="本次是否已成功發送無提及 Discord Embed 通知。", examples=[False])
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="非致命警告列表（例如圖片無法下載、未設定 DISCORD_TOKEN 或 Discord 通知失敗）。",
+        examples=[[]],
+    )
+    restaurant: PublicRestaurantSummary = Field(..., description="寫入後的公開餐廳資料。")
+
+
+class IngestErrorResponse(BaseModel):
+    """Error response body returned on HTTP 400, 401, 403, 429, and 503."""
+
+    detail: str = Field(..., description="錯誤原因說明。", examples=["缺少或無效的 Bearer Token。"])
 
 
 def compose_partner_comment(

@@ -5,6 +5,9 @@
 ## 端點與驗證
 
 - **Endpoint**: `POST https://discord-bottaberogudb.org/api/v1/ingest/restaurants`
+- **Live OpenAPI 3.1 JSON**: `https://discord-bottaberogudb.org/api/v1/openapi.json`（公開免驗證、附 `Access-Control-Allow-Origin: *`，僅收錄此合作夥伴寫入端點，不包含任何管理後台路由）
+- **Live Swagger UI 互動文件**: `https://discord-bottaberogudb.org/api/v1/docs`（可直接查看欄位範例並貼上 Bearer Token 進行測試；全站預設 `/docs`、`/redoc`、`/openapi.json` 維持停用回傳 `404`）
+- **版本庫內建 OpenAPI 規格檔**: [`docs/openapi.partner-ingest.json`](openapi.partner-ingest.json)（由 Pydantic 模型單一來源自動產生，可供 Swagger Editor、Postman、Scalar 或 SDK codegen 直接匯入）
 - **Content-Type**: `application/json`
 - **Authentication**: `Authorization: Bearer <your_partner_token>`
   - 金鑰由伺服器 `.env` 的 `INGEST_API_KEYS` 管理（格式 `<合作夥伴名稱>:<密鑰>`，以常數時間比對）。
