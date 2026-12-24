@@ -1,0 +1,1247 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "TC 的食事筆記 - Partner Ingest API",
+    "description": "TC 的食事筆記（Discord 餐廳記憶系統）對外合作夥伴餐廳寫入 API 規格。\n\n- **認證方式**：獨立 `Authorization: Bearer <token>`（`INGEST_API_KEYS`）\n- **限流機制**：依合作夥伴與來源 IP 計算每分鐘滑動視窗上限，超額回傳 `429` 與 `Retry-After`\n- **零 OpenAI 與預設靜默**：不觸發 LLM 呼叫，僅在 `notify_discord: true` 時發送無提及 Discord Embed",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://discord-bottaberogudb.org",
+      "description": "正式環境 HTTPS 伺服器"
+    }
+  ],
+  "paths": {
+    "/api/v1/ingest/restaurants": {
+      "post": {
+        "tags": [
+          "Partner Ingest"
+        ],
+        "summary": "寫入或冪等更新單筆餐廳資料",
+        "description": "提供可信任合作夥伴寫入結構化餐廳資料，全程零 OpenAI 呼叫，預設靜默入庫（`notify_discord: false`）。\n\n依序以正規化 `tabelog_url` → `google_place_id` → 正規化 `instagram_url` → `(name, area)` 進行多鍵冪等比對，並自動執行車站地區正規化、Google Places 缺漏補齊與受信任白名單圖片快取。",
+        "operationId": "ingestPartnerRestaurant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PartnerIngestPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "新建立一間餐廳（`action: \"created\"`）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PartnerIngestResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "命中既有餐廳並完成更新（`action: \"updated\"`）或冪等無異動（`action: \"unchanged\"`）。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PartnerIngestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "請求內容不是有效的 JSON 語法。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或無效的 `Authorization: Bearer` Token。",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "要求使用 Bearer 驗證方案。",
+                "schema": {
+                  "type": "string",
+                  "examples": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`notify_discord` 為 `true` 且指定的 `discord_channel_id` 不在允許頻道名單內。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "超過每分鐘滑動視窗限流上限（依合作夥伴與來源 IP 各自計算）。",
+            "headers": {
+              "Retry-After": {
+                "description": "建議重試前等待的秒數。",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1.0,
+                  "examples": [
+                    15
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "伺服器尚未設定 `INGEST_API_KEYS`，合作夥伴寫入 API 目前未啟用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "PartnerBearerAuth": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "IngestErrorResponse": {
+        "properties": {
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "description": "錯誤原因說明。",
+            "examples": [
+              "缺少或無效的 Bearer Token。"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "IngestErrorResponse",
+        "description": "Error response body returned on HTTP 400, 401, 403, 429, and 503."
+      },
+      "PartnerIngestPayload": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "description": "餐廳名稱（必填，去除前後空白後不可為空，最長 200 字元）。",
+            "examples": [
+              "平太周 味庵"
+            ]
+          },
+          "area": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Area",
+            "description": "地區或車站描述；支援車站與步行時間正規化（如「五反田駅徒歩4分」→「五反田」）。",
+            "examples": [
+              "五反田駅徒歩4分"
+            ]
+          },
+          "nearest_station": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nearest Station",
+            "description": "最近車站（當 area 省略時作為備援地區並套用相同正規化）。",
+            "examples": [
+              "池尻大橋駅徒歩5分"
+            ]
+          },
+          "station": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Station",
+            "description": "車站別名（當 area 與 nearest_station 皆省略時使用）。",
+            "examples": [
+              "五反田"
+            ]
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category",
+            "description": "料理分類（省略時預設為「未分類」，會正規化為站內標準分類，例如「拉麵」→「ラーメン」）。",
+            "examples": [
+              "拉麵"
+            ]
+          },
+          "visit_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "wishlist",
+                  "visited"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visit Status",
+            "description": "探店狀態：wishlist（想去）或 visited（已吃過）。省略時若有 visited_at 則為 visited，否則為 wishlist。",
+            "examples": [
+              "visited"
+            ]
+          },
+          "visited_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visited At",
+            "description": "造訪日期，支援 YYYY-MM-DD、YYYY.MM.DD、YYYY/MM/DD，正規化為 YYYY-MM-DD。",
+            "examples": [
+              "2026-10-01"
+            ]
+          },
+          "dish": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dish",
+            "description": "點餐品項；若 comment 未包含相同文字，會自動整理進結構化評論。",
+            "examples": [
+              "こってり 特別套餐"
+            ]
+          },
+          "price_jpy": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price Jpy",
+            "description": "消費日圓金額（0 到 1,000,000），可傳整數或金額字串（如 1630 或 \"¥1630\"）。",
+            "examples": [
+              1630,
+              "¥1630"
+            ]
+          },
+          "comment": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment",
+            "description": "實吃心得或備註（最長 4000 字元）。",
+            "examples": [
+              "背脂爆量但意外順口，蒜味超香。"
+            ]
+          },
+          "instagram_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instagram Url",
+            "description": "HTTPS Instagram 貼文、Reels 或 TV 網址，正規化後作為多鍵去重依據之一。",
+            "examples": [
+              "https://www.instagram.com/p/DhAcncwjz4M/"
+            ]
+          },
+          "tabelog_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tabelog Url",
+            "description": "HTTPS 食べログ餐廳頁網址（最高優先級去重鍵，自動移除 query 與行動版網域）。",
+            "examples": [
+              "https://tabelog.com/tokyo/A1316/A131603/13000001/"
+            ]
+          },
+          "google_place_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Google Place Id",
+            "description": "Google Place ID（如 ChIJ...），用於精準去重與 Google Places 資訊補齊。",
+            "examples": [
+              "ChIJU_vi2Wv1GGARCLKhgOQhHkM"
+            ]
+          },
+          "google_maps_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Google Maps Url",
+            "description": "HTTPS Google Maps 連結；若內含座標或 place_id 會自動解析。",
+            "examples": [
+              "https://www.google.com/maps/search/?api=1&query=%E5%B9%B3%E5%A4%AA%E5%91%A8&query_place_id=ChIJU_vi2Wv1GGARCLKhgOQhHkM"
+            ]
+          },
+          "latitude": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 90.0,
+                "minimum": -90.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latitude",
+            "description": "WGS84 緯度（-90 到 90），必須與 longitude 同時提供；明填值優先於 Places 補齊。",
+            "examples": [
+              35.626412
+            ]
+          },
+          "longitude": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 180.0,
+                "minimum": -180.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longitude",
+            "description": "WGS84 經度（-180 到 180），必須與 latitude 同時提供；明填值優先於 Places 補齊。",
+            "examples": [
+              139.723411
+            ]
+          },
+          "lunch_budget_text": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lunch Budget Text",
+            "description": "午餐預算文字（自動解析最小與最大金額區間）。",
+            "examples": [
+              "￥1,000～￥1,999"
+            ]
+          },
+          "dinner_budget_text": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dinner Budget Text",
+            "description": "晚餐預算文字（自動解析最小與最大金額區間）。",
+            "examples": [
+              "￥1,000～￥1,999"
+            ]
+          },
+          "business_hours_text": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 800
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Hours Text",
+            "description": "營業時間文字，會解析為結構化時段供「現在營業中／週日有開」篩選。",
+            "examples": [
+              "11:00 - 21:00"
+            ]
+          },
+          "image_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Url",
+            "description": "HTTPS 圖片網址；系統僅從受信任白名單網域下載快取（5 MB 上限），失敗時記於 warnings 而不中斷寫入。",
+            "examples": [
+              "https://storage.googleapis.com/ramening-media-prod/heitaishu.jpg"
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tags",
+            "description": "標籤陣列（更新時會與既有標籤合併去重）。",
+            "examples": [
+              [
+                "背脂",
+                "濃厚"
+              ]
+            ]
+          },
+          "keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Keywords",
+            "description": "額外搜尋關鍵字（與 tags 合併儲存）。",
+            "examples": [
+              [
+                "五反田拉麵",
+                "豚骨"
+              ]
+            ]
+          },
+          "recommended_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended By",
+            "description": "推薦者顯示名稱；省略時自動填入 Bearer Token 對應的合作夥伴名稱。",
+            "examples": [
+              "奶辰吃拉麵"
+            ]
+          },
+          "notify_discord": {
+            "type": "boolean",
+            "title": "Notify Discord",
+            "description": "是否在新增或更新時發送無提及 Discord Embed 通知；預設 false（靜默寫入）。",
+            "default": false,
+            "examples": [
+              false
+            ]
+          },
+          "discord_channel_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Discord Channel Id",
+            "description": "目標 Discord 頻道 ID（僅 notify_discord=true 時有效，須位於伺服器允許名單內，否則回傳 403）。",
+            "examples": [
+              "123456789012345678"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "PartnerIngestPayload",
+        "description": "Validated HTTP boundary payload for POST /api/v1/ingest/restaurants.",
+        "examples": [
+          {
+            "area": "五反田駅徒歩4分",
+            "category": "拉麵",
+            "comment": "背脂爆量但意外順口，蒜味超香。",
+            "dish": "こってり 特別套餐",
+            "google_place_id": "ChIJU_vi2Wv1GGARCLKhgOQhHkM",
+            "image_url": "https://storage.googleapis.com/ramening-media-prod/heitaishu.jpg",
+            "instagram_url": "https://www.instagram.com/p/DhAcncwjz4M/",
+            "name": "平太周 味庵",
+            "notify_discord": false,
+            "price_jpy": 1630,
+            "tags": [
+              "背脂",
+              "濃厚"
+            ],
+            "visited_at": "2026-10-01"
+          }
+        ]
+      },
+      "PartnerIngestResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "description": "寫入或冪等收斂是否成功。",
+            "examples": [
+              true
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "created",
+              "updated",
+              "unchanged"
+            ],
+            "title": "Action",
+            "description": "收斂動作：created（新建立，HTTP 201）、updated（補齊欄位或追加新評論，HTTP 200）、unchanged（重複送出且無異動，HTTP 200）。",
+            "examples": [
+              "created"
+            ]
+          },
+          "restaurant_id": {
+            "type": "integer",
+            "title": "Restaurant Id",
+            "description": "資料庫中的餐廳主鍵 ID。",
+            "examples": [
+              65
+            ]
+          },
+          "detail_url": {
+            "type": "string",
+            "title": "Detail Url",
+            "description": "公開餐廳詳情頁深連結。",
+            "examples": [
+              "https://discord-bottaberogudb.org/?shop=65"
+            ]
+          },
+          "map_url": {
+            "type": "string",
+            "title": "Map Url",
+            "description": "公開互動地圖定位深連結。",
+            "examples": [
+              "https://discord-bottaberogudb.org/map?shop=65"
+            ]
+          },
+          "discord_notified": {
+            "type": "boolean",
+            "title": "Discord Notified",
+            "description": "本次是否已成功發送無提及 Discord Embed 通知。",
+            "examples": [
+              false
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings",
+            "description": "非致命警告列表（例如圖片無法下載、未設定 DISCORD_TOKEN 或 Discord 通知失敗）。",
+            "examples": [
+              []
+            ]
+          },
+          "restaurant": {
+            "$ref": "#/components/schemas/PublicRestaurantSummary",
+            "description": "寫入後的公開餐廳資料。"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "action",
+          "restaurant_id",
+          "detail_url",
+          "map_url",
+          "discord_notified",
+          "restaurant"
+        ],
+        "title": "PartnerIngestResponse",
+        "description": "Response body returned by POST /api/v1/ingest/restaurants on HTTP 201 and HTTP 200.",
+        "examples": [
+          {
+            "action": "created",
+            "detail_url": "https://discord-bottaberogudb.org/?shop=65",
+            "discord_notified": false,
+            "map_url": "https://discord-bottaberogudb.org/map?shop=65",
+            "ok": true,
+            "restaurant": {
+              "area": "五反田",
+              "business_hours_text": "11:00 - 21:00",
+              "business_hours_updated_at": "2026-10-01T12:00:00+00:00",
+              "category": "ラーメン",
+              "comment_items": [
+                {
+                  "comment": "造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。\nInstagram: https://www.instagram.com/p/DhAcncwjz4M/",
+                  "created_at": "2026-10-01 12:00:00",
+                  "id": 101,
+                  "restaurant_id": 65
+                }
+              ],
+              "comments": "造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。\nInstagram: https://www.instagram.com/p/DhAcncwjz4M/",
+              "created_at": "2026-10-01 12:00:00",
+              "dinner_budget_max": 1999,
+              "dinner_budget_min": 1000,
+              "dinner_budget_text": "￥1,000～￥1,999",
+              "google_maps_url": "https://www.google.com/maps/search/?api=1&query=%E5%B9%B3%E5%A4%AA%E5%91%A8&query_place_id=ChIJU_vi2Wv1GGARCLKhgOQhHkM",
+              "id": 65,
+              "image_url": "/uploads/restaurants/restaurant-65.jpg",
+              "is_open_now": true,
+              "is_open_sunday": true,
+              "keywords": [
+                "背脂",
+                "濃厚"
+              ],
+              "latitude": 35.626412,
+              "longitude": 139.723411,
+              "name": "平太周 味庵",
+              "price_updated_at": "2026-10-01T12:00:00+00:00",
+              "recommended_by": "奶辰吃拉麵",
+              "tabelog_status": "open",
+              "tags": [
+                "背脂",
+                "濃厚"
+              ],
+              "visit_status": "visited"
+            },
+            "restaurant_id": 65,
+            "warnings": []
+          }
+        ]
+      },
+      "PublicRestaurantComment": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id",
+            "description": "評論列主鍵 ID。",
+            "examples": [
+              101
+            ]
+          },
+          "restaurant_id": {
+            "type": "integer",
+            "title": "Restaurant Id",
+            "description": "所屬餐廳 ID。",
+            "examples": [
+              65
+            ]
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "description": "評論內容。",
+            "examples": [
+              "造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At",
+            "description": "評論建立時間（UTC ISO 字串或資料庫時間戳）。",
+            "examples": [
+              "2026-10-01 12:00:00"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "restaurant_id",
+          "comment",
+          "created_at"
+        ],
+        "title": "PublicRestaurantComment",
+        "description": "Public comment item returned inside PublicRestaurantSummary."
+      },
+      "PublicRestaurantSummary": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id",
+            "description": "餐廳 ID。",
+            "examples": [
+              65
+            ]
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "餐廳名稱。",
+            "examples": [
+              "平太周 味庵"
+            ]
+          },
+          "category": {
+            "type": "string",
+            "title": "Category",
+            "description": "正規化後的料理分類。",
+            "examples": [
+              "ラーメン"
+            ]
+          },
+          "area": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Area",
+            "description": "正規化後的地區或車站名稱。",
+            "examples": [
+              "五反田"
+            ]
+          },
+          "tabelog_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tabelog Url",
+            "description": "正規化後的食べログ網址。",
+            "examples": [
+              "https://tabelog.com/tokyo/A1316/A131603/13000001/"
+            ]
+          },
+          "google_maps_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Google Maps Url",
+            "description": "Google Maps 連結。",
+            "examples": [
+              "https://www.google.com/maps/search/?api=1&query=%E5%B9%B3%E5%A4%AA%E5%91%A8&query_place_id=ChIJU_vi2Wv1GGARCLKhgOQhHkM"
+            ]
+          },
+          "image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Url",
+            "description": "本機快取圖片路徑或外部安全圖片網址。",
+            "examples": [
+              "/uploads/restaurants/restaurant-65.jpg"
+            ]
+          },
+          "comments": {
+            "type": "string",
+            "title": "Comments",
+            "description": "公開顯示用的彙整評論文字。",
+            "default": "",
+            "examples": [
+              "造訪日期：2026-10-01\n品項：こってり 特別套餐（¥1,630）\n背脂爆量但意外順口，蒜味超香。\nInstagram: https://www.instagram.com/p/DhAcncwjz4M/"
+            ]
+          },
+          "keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Keywords",
+            "description": "搜尋關鍵字列表。",
+            "examples": [
+              [
+                "背脂",
+                "濃厚"
+              ]
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tags",
+            "description": "標籤列表。",
+            "examples": [
+              [
+                "背脂",
+                "濃厚"
+              ]
+            ]
+          },
+          "comment_items": {
+            "items": {
+              "$ref": "#/components/schemas/PublicRestaurantComment"
+            },
+            "type": "array",
+            "title": "Comment Items",
+            "description": "公開評論明細列。"
+          },
+          "recommended_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended By",
+            "description": "推薦者或合作夥伴名稱。",
+            "examples": [
+              "奶辰吃拉麵"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At",
+            "description": "建立時間戳。",
+            "examples": [
+              "2026-10-01 12:00:00"
+            ]
+          },
+          "lunch_budget_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lunch Budget Text",
+            "description": "午餐預算文字。",
+            "examples": [
+              "￥1,000～￥1,999"
+            ]
+          },
+          "lunch_budget_min": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lunch Budget Min",
+            "description": "午餐預算下限（日圓）。",
+            "examples": [
+              1000
+            ]
+          },
+          "lunch_budget_max": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lunch Budget Max",
+            "description": "午餐預算上限（日圓）。",
+            "examples": [
+              1999
+            ]
+          },
+          "dinner_budget_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dinner Budget Text",
+            "description": "晚餐預算文字。",
+            "examples": [
+              "￥1,000～￥1,999"
+            ]
+          },
+          "dinner_budget_min": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dinner Budget Min",
+            "description": "晚餐預算下限（日圓）。",
+            "examples": [
+              1000
+            ]
+          },
+          "dinner_budget_max": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dinner Budget Max",
+            "description": "晚餐預算上限（日圓）。",
+            "examples": [
+              1999
+            ]
+          },
+          "price_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price Updated At",
+            "description": "價格最後更新時間。",
+            "examples": [
+              "2026-10-01T12:00:00+00:00"
+            ]
+          },
+          "business_hours_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Hours Text",
+            "description": "營業時間原文。",
+            "examples": [
+              "11:00 - 21:00"
+            ]
+          },
+          "business_hours_updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Hours Updated At",
+            "description": "營業時間最後更新時間。",
+            "examples": [
+              "2026-10-01T12:00:00+00:00"
+            ]
+          },
+          "visit_status": {
+            "type": "string",
+            "enum": [
+              "wishlist",
+              "visited"
+            ],
+            "title": "Visit Status",
+            "description": "探店狀態。",
+            "examples": [
+              "visited"
+            ]
+          },
+          "latitude": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latitude",
+            "description": "WGS84 緯度。",
+            "examples": [
+              35.626412
+            ]
+          },
+          "longitude": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Longitude",
+            "description": "WGS84 經度。",
+            "examples": [
+              139.723411
+            ]
+          },
+          "business_hours_json": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Hours Json",
+            "description": "結構化營業時間 JSON 字串。",
+            "examples": [
+              null
+            ]
+          },
+          "tabelog_status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed",
+              "relocated",
+              "paused",
+              "unknown"
+            ],
+            "title": "Tabelog Status",
+            "description": "營業狀態。",
+            "default": "open",
+            "examples": [
+              "open"
+            ]
+          },
+          "tabelog_status_checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tabelog Status Checked At",
+            "description": "狀態最後巡檢時間。",
+            "examples": [
+              null
+            ]
+          },
+          "is_open_now": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Open Now",
+            "description": "依 Asia/Tokyo 目前時間判斷是否營業中（無法解析時為 null）。",
+            "examples": [
+              true
+            ]
+          },
+          "is_open_sunday": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Open Sunday",
+            "description": "週日是否營業（無法解析時為 null）。",
+            "examples": [
+              true
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "category",
+          "created_at",
+          "visit_status"
+        ],
+        "title": "PublicRestaurantSummary",
+        "description": "Public restaurant projection returned by PartnerIngestResponse (internal Discord fields omitted)."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    },
+    "securitySchemes": {
+      "PartnerBearerAuth": {
+        "type": "http",
+        "description": "合作夥伴專屬 Bearer Token（對應伺服器 `.env` 的 `INGEST_API_KEYS` 設定）。",
+        "scheme": "bearer"
+      }
+    }
+  }
+}

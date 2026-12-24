@@ -30,12 +30,16 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from dotenv import load_dotenv
-from fastapi import Depends, HTTPException, FastAPI, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, Security
 from fastapi.encoders import jsonable_encoder
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -68,7 +72,10 @@ from hours_parser import (
     is_open_on_sunday,
 )
 from ingest_service import (
+    DEFAULT_PUBLIC_BASE_URL,
+    IngestErrorResponse,
     PartnerIngestPayload,
+    PartnerIngestResponse,
     SlidingWindowRateLimiter,
     authenticate_bearer_token,
     ingest_partner_restaurant,
@@ -462,6 +469,163 @@ def require_ingest_partner(request: Request) -> str:
             headers={"Retry-After": str(retry_after)},
         )
     return partner
+
+
+PARTNER_OPENAPI_TITLE = "TC 的食事筆記 - Partner Ingest API"
+PARTNER_DOCS_TITLE = "TC 的食事筆記 - Partner Ingest API Docs"
+PARTNER_OPENAPI_CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def resolve_partner_openapi_base_url() -> str:
+    """Resolve the canonical public HTTPS server URL advertised in the partner OpenAPI schema."""
+
+    return (
+        os.getenv("PUBLIC_BASE_URL", "").strip()
+        or os.getenv("PUBLIC_WEB_URL", "").strip()
+        or DEFAULT_PUBLIC_BASE_URL
+    ).rstrip("/")
+
+
+def build_partner_openapi_schema(public_base_url: str = DEFAULT_PUBLIC_BASE_URL) -> dict[str, Any]:
+    """Build a strictly scoped OpenAPI 3.1.0 schema containing only POST /api/v1/ingest/restaurants."""
+
+    clean_base_url = (public_base_url or DEFAULT_PUBLIC_BASE_URL).strip().rstrip("/") or DEFAULT_PUBLIC_BASE_URL
+    bearer_scheme = HTTPBearer(
+        scheme_name="PartnerBearerAuth",
+        description="合作夥伴專屬 Bearer Token（對應伺服器 `.env` 的 `INGEST_API_KEYS` 設定）。",
+    )
+    router = APIRouter()
+
+    @router.post(
+        "/api/v1/ingest/restaurants",
+        operation_id="ingestPartnerRestaurant",
+        tags=["Partner Ingest"],
+        summary="寫入或冪等更新單筆餐廳資料",
+        description=(
+            "提供可信任合作夥伴寫入結構化餐廳資料，全程零 OpenAI 呼叫，預設靜默入庫（`notify_discord: false`）。\n\n"
+            "依序以正規化 `tabelog_url` → `google_place_id` → 正規化 `instagram_url` → `(name, area)` "
+            "進行多鍵冪等比對，並自動執行車站地區正規化、Google Places 缺漏補齊與受信任白名單圖片快取。"
+        ),
+        status_code=201,
+        response_model=PartnerIngestResponse,
+        responses={
+            200: {
+                "model": PartnerIngestResponse,
+                "description": "命中既有餐廳並完成更新（`action: \"updated\"`）或冪等無異動（`action: \"unchanged\"`）。",
+            },
+            201: {
+                "model": PartnerIngestResponse,
+                "description": "新建立一間餐廳（`action: \"created\"`）。",
+            },
+            400: {
+                "model": IngestErrorResponse,
+                "description": "請求內容不是有效的 JSON 語法。",
+            },
+            401: {
+                "model": IngestErrorResponse,
+                "description": "缺少或無效的 `Authorization: Bearer` Token。",
+                "headers": {
+                    "WWW-Authenticate": {
+                        "description": "要求使用 Bearer 驗證方案。",
+                        "schema": {"type": "string", "examples": ["Bearer"]},
+                    }
+                },
+            },
+            403: {
+                "model": IngestErrorResponse,
+                "description": "`notify_discord` 為 `true` 且指定的 `discord_channel_id` 不在允許頻道名單內。",
+            },
+            429: {
+                "model": IngestErrorResponse,
+                "description": "超過每分鐘滑動視窗限流上限（依合作夥伴與來源 IP 各自計算）。",
+                "headers": {
+                    "Retry-After": {
+                        "description": "建議重試前等待的秒數。",
+                        "schema": {"type": "integer", "minimum": 1, "examples": [15]},
+                    }
+                },
+            },
+            503: {
+                "model": IngestErrorResponse,
+                "description": "伺服器尚未設定 `INGEST_API_KEYS`，合作夥伴寫入 API 目前未啟用。",
+            },
+        },
+    )
+    def _partner_ingest_schema_stub(
+        payload: PartnerIngestPayload,
+        _: HTTPAuthorizationCredentials = Security(bearer_scheme),
+    ) -> PartnerIngestResponse:
+        raise NotImplementedError
+
+    return get_openapi(
+        title=PARTNER_OPENAPI_TITLE,
+        version="1.0.0",
+        openapi_version="3.1.0",
+        description=(
+            "TC 的食事筆記（Discord 餐廳記憶系統）對外合作夥伴餐廳寫入 API 規格。\n\n"
+            "- **認證方式**：獨立 `Authorization: Bearer <token>`（`INGEST_API_KEYS`）\n"
+            "- **限流機制**：依合作夥伴與來源 IP 計算每分鐘滑動視窗上限，超額回傳 `429` 與 `Retry-After`\n"
+            "- **零 OpenAI 與預設靜默**：不觸發 LLM 呼叫，僅在 `notify_discord: true` 時發送無提及 Discord Embed"
+        ),
+        routes=router.routes,
+        servers=[{"url": clean_base_url, "description": "正式環境 HTTPS 伺服器"}],
+    )
+
+
+def partner_docs_csp(public_base_url: str) -> str:
+    """Build a scoped Content-Security-Policy for Swagger UI on /api/v1/docs only."""
+
+    parsed = urlparse(public_base_url)
+    connect_sources = ["'self'"]
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        if origin not in connect_sources:
+            connect_sources.append(origin)
+    return (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; "
+        "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "font-src 'self' https://cdn.jsdelivr.net data:; "
+        f"connect-src {' '.join(connect_sources)}; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    )
+
+
+@app.get("/api/v1/openapi.json")
+def partner_openapi_json() -> JSONResponse:
+    """Serve the strictly scoped OpenAPI 3.1.0 JSON schema for external partners."""
+
+    schema = build_partner_openapi_schema(resolve_partner_openapi_base_url())
+    return JSONResponse(content=schema, headers=PARTNER_OPENAPI_CORS_HEADERS)
+
+
+@app.options("/api/v1/openapi.json")
+def partner_openapi_options() -> Response:
+    """Allow CORS preflight for read-only OpenAPI schema discovery tools."""
+
+    return Response(status_code=204, headers=PARTNER_OPENAPI_CORS_HEADERS)
+
+
+@app.get("/api/v1/docs", response_class=HTMLResponse)
+def partner_swagger_ui() -> HTMLResponse:
+    """Serve Swagger UI backed exclusively by /api/v1/openapi.json."""
+
+    response = get_swagger_ui_html(
+        openapi_url="/api/v1/openapi.json",
+        title=PARTNER_DOCS_TITLE,
+        swagger_favicon_url="/static/favicon.svg",
+    )
+    response.headers["Content-Security-Policy"] = partner_docs_csp(resolve_partner_openapi_base_url())
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @app.post("/api/v1/ingest/restaurants")

@@ -224,6 +224,7 @@ GOOGLE_SHEETS_WORKSHEET=restaurants
 - **スライディングウィンドウ制限**：`INGEST_RATE_LIMIT_PER_MINUTE`（既定 `30`）でパートナーおよび送信元 IP ごとに制限し、超過時は `429` を返します。
 - **既定のサイレント登録と任意の Discord 通知**：`notify_discord` は既定 `false`（Discord へ送信しない）。`true` の場合のみ許可チャンネル（`discord_channel_id` → `INGEST_NOTIFY_CHANNEL_ID` → 許可チャンネル設定）へメンション無効の Embed を送信します。
 - **マルチキー冪等性と二重保存防止**：`tabelog_url` → `google_place_id` → 正規化 `instagram_url` → `(name, area)` の優先順で既存店舗を統合し、同一コメントの重複追記を防ぎます。`.env` に `INGEST_API_SKIP_BOT_IDS` を設定すると、`bot.py` の自動保存が API 連携済み外部 Bot の投稿をスキップします（手動の右クリック保存は引き続き利用可能です）。
+- **OpenAPI 3.1 仕様とインタラクティブドキュメント**：パートナー取り込みエンドポイントのみを公開する `https://discord-bottaberogudb.org/api/v1/openapi.json`、Swagger UI `https://discord-bottaberogudb.org/api/v1/docs`、およびリポジトリ同梱仕様ファイル [`docs/openapi.partner-ingest.json`](docs/openapi.partner-ingest.json) を提供します（`/admin` などの管理ルートは一切含めず、既定の `/docs`・`/redoc`・`/openapi.json` は引き続き無効化しています）。
 
 詳細なフィールド仕様とサンプルは [パートナー取り込み API 仕様書（繁体字中国語）](docs/PARTNER_INGEST_API.md) を参照してください。
 
@@ -246,7 +247,7 @@ GOOGLE_SHEETS_WORKSHEET=restaurants
 
 本番環境では、固定かつ秘匿した `SESSION_SECRET` を設定してください。例えば、`python -c "import secrets; print(secrets.token_hex(32))"` を実行して生成できます。未設定の場合は警告を出し、プロセスごとに一時キーを生成するため、再起動するとログインが無効になります。複数の worker は同じキーを共有する必要があります。ログアウトすると、ブラウザの cookie は即座に削除されます。`SESSION_SECRET` または `ADMIN_PASSWORD` を変更すると、それまでに発行したすべての session cookie が無効になります。
 
-ログインに 5 回失敗すると、その IP を 15 分間ロックします。ログインに成功すると、その IP の失敗記録を消去します。ローカルのリバースプロキシからの `X-Forwarded-For` に限り、最後のアドレスを IP の判定に使用します。失敗記録は各プロセスのメモリに保存します。現在の単一 worker 構成では利用できますが、複数 worker の構成では別途、共有のレート制限を設ける必要があります。API ドキュメントのルート `/docs`、`/redoc`、`/openapi.json` は無効化しています。公開 API は Discord の送信元チャンネル、送信元メッセージ、作成者のフィールドを返しません。推薦者は引き続き公開表示されます。
+ログインに 5 回失敗すると、その IP を 15 分間ロックします。ログインに成功すると、その IP の失敗記録を消去します。ローカルのリバースプロキシからの `X-Forwarded-For` に限り、最後のアドレスを IP の判定に使用します。失敗記録は各プロセスのメモリに保存します。現在の単一 worker 構成では利用できますが、複数 worker の構成では別途、共有のレート制限を設ける必要があります。既定の API ドキュメントルート `/docs`、`/redoc`、`/openapi.json` は無効化しています（パートナー取り込みエンドポイント専用の `/api/v1/openapi.json` と `/api/v1/docs` のみを別途公開し、管理ルートは一切含めません）。公開 API は Discord の送信元チャンネル、送信元メッセージ、作成者のフィールドを返しません。推薦者は引き続き公開表示されます。
 
 できること：
 
